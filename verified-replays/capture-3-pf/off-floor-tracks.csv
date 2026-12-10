@@ -1,0 +1,6 @@
+camera,local_id,observations,closest_floor_distance_m
+Hall,9,19,-0.53
+HallSide,2,12,-0.649
+HallSide,5,5,-0.637
+HallSide,8,5,-0.599
+HallSide,10,7,-0.538

@@ -1,0 +1,63 @@
+{
+  "mode": "offline dataset replay",
+  "capture": 3,
+  "passage": "PF",
+  "source_frames": {
+    "HallWide.mp4": 4094,
+    "HallSeg.mp4": 4094,
+    "PF.mp4": 4094
+  },
+  "shared_source_frames": 4094,
+  "ignored_trailing_pc_frames": 0,
+  "source_fps": 25,
+  "sample_step": 2,
+  "analyzed_fps": 12.5,
+  "analyzed_frames_per_camera": 2047,
+  "source_start_frame": 0,
+  "detector_imgsz": 480,
+  "sha256": {
+    "HallWide.mp4": "c9a70b0c72199f4c5d1816904e5522f58c43669d22633fa35bc861c80358717d",
+    "HallSeg.mp4": "9bed29beb83c4a8288f14b836c34109f44c5212f5adfc2bcb1a4c8f10d9c9572",
+    "PF.mp4": "22f6d06141ace9698e0141b96c80da88832da9e685320240ac2e668da49cdff1",
+    "yolo11n.pt": "0ebbc80d4a7680d14987a577cd21342b65ecfd94632bd9a8da63ae6417644ee1",
+    "osnet-msmt17.pth": "8a07e8da38946f7cee37f4561617bf8b6d2fe8f3a4027852893ea092e46d919f",
+    "replay_citic_capture3.py": "96ab118d1d2ec1ff683554b476ca860a01b04dc2467ccfde0997050732e6c055"
+  },
+  "checkpoint_reference": "reports/citic-capture3-pf-reference.csv",
+  "checkpoint_reference_sha256": "2d2dacfe78dee1faa174546b4a8faee7798a4286d60fb9588e3bf3537b0db5f9",
+  "tracker": "independent Supervision ByteTrack per camera",
+  "detector_source": "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.pt",
+  "reid_source": "https://drive.google.com/file/d/1SigwBE6mPdqiJMqhuIY4aqC7--5CsMal/view",
+  "reid_architecture": "osnet_ain_x1_0 trained on MSMT17 (combineall=True)",
+  "same_camera_threshold": 0.79,
+  "cross_camera_threshold": 0.74,
+  "hall_reacquisition_seconds": 8,
+  "passage_reacquisition_seconds": 30,
+  "cross_camera_seconds": [
+    3,
+    120
+  ],
+  "calibrated_overlap": [
+    "Hall",
+    "HallSide"
+  ],
+  "rejected_off_floor_tracks": 5,
+  "interpolation_max_gap_seconds": 0.8,
+  "checkpoints": 28,
+  "splits": {},
+  "false_merges": {},
+  "checkpoint_counts": {
+    "detected": 26,
+    "interpolated": 2,
+    "missed": 0,
+    "unassigned": 0,
+    "ambiguous": 0
+  },
+  "identity_pass": true,
+  "decoded_export_frames": {
+    "HallWide.mp4": 2047,
+    "HallSeg.mp4": 2047,
+    "PF.mp4": 2047,
+    "three-camera.mp4": 2047
+  }
+}
