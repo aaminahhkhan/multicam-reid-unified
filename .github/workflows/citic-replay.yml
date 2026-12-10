@@ -93,6 +93,11 @@ jobs:
           if hashlib.sha256(reid.read_bytes()).hexdigest() != "8a07e8da38946f7cee37f4561617bf8b6d2fe8f3a4027852893ea092e46d919f":
               raise SystemExit("OSNet checkpoint checksum mismatch")
           PY
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          ffmpeg -version
       - name: Replay three views and audit checkpoints
         run: |
           set -o pipefail
@@ -106,5 +111,42 @@ jobs:
           path: |
             hosted-results/
             outputs/hosted-capture1/diagnostics/PF/
-            outputs/hosted-capture1/passing/PF/three-camera.mp4
           retention-days: 14
+
+      - name: Upload verified three-camera video
+        uses: actions/upload-artifact@v4
+        with:
+          name: citic-capture1-verified-video
+          path: |
+            outputs/hosted-capture1/passing/PF/three-camera.mp4
+            outputs/hosted-capture1/passing/PF/manifest.json
+            outputs/hosted-capture1/passing/PF/checkpoint-audit.csv
+          if-no-files-found: error
+          retention-days: 14
+
+  save-verified-replay:
+    needs: replay
+    if: github.event_name == 'push' && github.ref == 'refs/heads/codex/three-camera-reid'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: codex/three-camera-reid
+      - uses: actions/download-artifact@v4
+        with:
+          name: citic-capture1-verified-video
+          path: verified-replays/capture-1-pf
+      - name: Commit the passing video and audit
+        run: |
+          set -euo pipefail
+          destination=verified-replays/capture-1-pf
+          jq -e '.capture == 1 and .identity_pass and .decoded_export_frames["three-camera.mp4"] == .analyzed_frames_per_camera' "$destination/manifest.json"
+          sed -i 's/\r$//' "$destination/checkpoint-audit.csv"
+          (cd "$destination" && sha256sum three-camera.mp4 > SHA256SUMS)
+          git add "$destination/manifest.json" "$destination/checkpoint-audit.csv" "$destination/SHA256SUMS"
+          git add -f "$destination/three-camera.mp4"
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name=github-actions -c user.email=41898282+github-actions\[bot\]@users.noreply.github.com commit -m "Save verified three-camera Capture 1 replay"
+          git push origin HEAD:refs/heads/codex/three-camera-reid
