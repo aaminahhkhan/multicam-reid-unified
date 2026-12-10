@@ -1,0 +1,102 @@
+name: CITIC three-camera hosted replay
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/three-camera-reid]
+    paths:
+      - '.github/workflows/citic-replay.yml'
+      - 'src/multicam/**'
+      - 'tools/**'
+permissions:
+  contents: read
+concurrency:
+  group: citic-replay-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      YOLO_CONFIG_DIR: ${{ runner.temp }}/ultralytics
+      MPLCONFIGDIR: ${{ runner.temp }}/matplotlib
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CPU dependencies and run tests
+        run: |
+          python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -e '.[test]'
+          python -m pytest -q
+      - name: Fetch Capture 1 and model inputs
+        run: |
+          python - <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path, PurePosixPath
+          import shutil
+          from tempfile import TemporaryDirectory
+          from urllib.request import urlopen
+          import zipfile
+
+          destination = Path("outputs/citic-handoff")
+          destination.mkdir(parents=True, exist_ok=True)
+          remaining = {"HallWide.mp4", "HallSeg.mp4", "PF.mp4"}
+
+          def download(url, target):
+              with urlopen(url, timeout=90) as source, target.open("wb") as sink:
+                  shutil.copyfileobj(source, sink)
+
+          with urlopen("https://zenodo.org/api/records/17512043", timeout=90) as source:
+              files = json.load(source)["files"]
+          for entry in files:
+              key = entry["key"]
+              name = PurePosixPath(key).name
+              if name in remaining and "capture1" in key.lower():
+                  download(entry["links"]["self"], destination / name)
+                  remaining.remove(name)
+          archives = [e for e in files if e["key"].lower().endswith(".zip")]
+          archives.sort(key=lambda e: "capture1" not in e["key"].lower())
+          with TemporaryDirectory() as directory:
+              for entry in archives:
+                  if not remaining:
+                      break
+                  key = entry["key"].lower()
+                  if "capture2" in key or "capture3" in key:
+                      continue
+                  archive = Path(directory) / "record.zip"
+                  download(entry["links"]["self"], archive)
+                  with zipfile.ZipFile(archive) as bundle:
+                      for member in bundle.infolist():
+                          name = PurePosixPath(member.filename).name
+                          if name in remaining and "capture1" in (key + "/" + member.filename.lower()):
+                              with bundle.open(member) as source, (destination / name).open("wb") as sink:
+                                  shutil.copyfileobj(source, sink)
+                              remaining.remove(name)
+                  archive.unlink()
+          if remaining:
+              raise SystemExit(f"Capture 1 files missing: {sorted(remaining)}; publisher files: {[e['key'] for e in files]}")
+          download("https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.pt",
+                   destination / "yolo11n.pt")
+          reid = destination / "osnet-upstream.pth"
+          download("https://huggingface.co/kaiyangzhou/osnet/resolve/main/"
+                   "osnet_ain_x1_0_msmt17_256x128_amsgrad_ep50_lr0.0015_coslr_b64_fb10_softmax_labsmth_flip_jitter.pth",
+                   reid)
+          if hashlib.sha256(reid.read_bytes()).hexdigest() != "8a07e8da38946f7cee37f4561617bf8b6d2fe8f3a4027852893ea092e46d919f":
+              raise SystemExit("OSNet checkpoint checksum mismatch")
+          PY
+      - name: Replay three views and audit checkpoints
+        run: |
+          set -o pipefail
+          mkdir -p hosted-results
+          python tools/replay_citic_return.py | tee hosted-results/replay.txt
+          run_dir="$(find outputs/citic-handoff/saved -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+          cp "$run_dir"/camera_*.mp4 "$run_dir"/identity-timeline.csv hosted-results/
+          python tools/audit_citic.py hosted-results/identity-timeline.csv --require-pass | tee hosted-results/checkpoint-audit.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: citic-capture1-three-camera
+          path: hosted-results/
+          retention-days: 14
