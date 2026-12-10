@@ -1,0 +1,28 @@
+# Example of eight sources of different types executing in ONE run.
+# Change URLs, local file names and camera index before running.
+sources:
+  - {id: entrance,   kind: rtsp,        uri: 'rtsp://192.168.1.201:554/stream1', fps: 8}
+  - {id: corridor,   kind: rtsp,        uri: 'rtsp://192.168.1.202:554/stream1', fps: 8}
+  - {id: parking,    kind: http_stream, uri: 'http://192.168.1.203:8080/video', fps: 8}
+  - {id: gate,       kind: snapshot,    uri: 'http://192.168.1.204:8080/shot.jpg', fps: 4}
+  - {id: desk,       kind: webcam,      uri: 0, fps: 8}
+  - {id: stairs,     kind: file,        uri: samples/stairs.mp4, fps: 8}
+  - {id: hall,       kind: file,        uri: samples/hall.mp4, fps: 8}
+  - {id: courtyard,  kind: file,        uri: samples/courtyard.mp4, fps: 8}
+transitions:
+  - {source: entrance, destination: corridor, min_seconds: 2, max_seconds: 90}
+  - {source: corridor, destination: entrance, min_seconds: 2, max_seconds: 90}
+  - {source: corridor, destination: hall, min_seconds: 4, max_seconds: 120}
+  - {source: hall, destination: corridor, min_seconds: 4, max_seconds: 120}
+  - {source: hall, destination: stairs, min_seconds: 3, max_seconds: 100}
+  - {source: stairs, destination: hall, min_seconds: 3, max_seconds: 100}
+  - {source: gate, destination: entrance, min_seconds: 1, max_seconds: 120}
+  - {source: entrance, destination: gate, min_seconds: 1, max_seconds: 120}
+# Define all real links, including overlap, before using strict topology.
+reid_checkpoint: models/osnet_person_reid.pth
+reid_architecture: osnet_ain_x1_0
+reid_device: cuda
+detector_weights: yolo11n.pt
+detector_device: '0'
+preview: true
+save_events: true
