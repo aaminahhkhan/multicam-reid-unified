@@ -41,3 +41,9 @@ The current scope is Hall Camera 1 (HallWide), Hall Camera 2 (HallSeg), and Pass
 Chuchu, please own the physical-camera validation with three authorized, synchronized feeds and consenting volunteers. Record forward and reverse handoffs, two people crossing in the Hall overlap, exits and re-entry, and misses. Share the tested commit, feed labels, run duration, processing rate, and counts for missed detections, ID switches, split IDs, and false merges. Use anonymous IDs and keep stream credentials out of Git. The dataset work continues against CITIC, including the known false merge and a separate labeled sequence. Compare notes here before changing association logic.
 
 For a readiness report, verify identities against labeled observations and report the denominator and errors for each scenario. Require zero observed false merges, ID switches, and missed expected handoffs in the agreed live acceptance scenarios. Report detection recall and any misses explicitly before signing off. Attach compact logs and reports to Git; store footage separately in approved cloud storage.
+
+### Association change under replay test
+
+The two Hall detections at 7.4 s are both volunteer 1. The two Hall detections at 40.2 s are both volunteer 2. The baseline incorrectly reused G0001 across those visits. The candidate change makes appearance-only matches wait for calibrated geometry while the paired view is active, and limits reuse across the Hall pair to eight seconds since the last sighting in either Hall view. Eight seconds is a provisional setting for CITIC Capture 1. Passageway transition windows are still 3–120 seconds.
+
+Chuchu, please share your live-test status here. Can the three physical feeds be run together, and which crossing or handoff cases have you already observed? Please include any split, missed detection, or false merge with its camera and timestamp so it can become a regression case.

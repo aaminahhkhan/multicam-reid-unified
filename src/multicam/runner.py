@@ -65,7 +65,7 @@ class Runner:
         self.models = models  # injection for deterministic tests
         self.overlap = overlap
         self.tracker_factory = tracker_factory or (lambda fps: CameraTracker(int(fps)))
-        self.associator = GlobalAssociator(cfg)
+        self.associator = GlobalAssociator(cfg, calibrated_pair=overlap[0] if overlap else None)
         self.bus = LatestFrameBus()
         self.stop = threading.Event()
         self.frame_counts = defaultdict(int)

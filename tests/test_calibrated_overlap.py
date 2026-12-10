@@ -58,3 +58,35 @@ def test_distinct_view_can_build_its_own_handoff_evidence_after_confirmation():
     m.observe('b',9,np.array([0.,.92,.39]),2.)
     assert len([t for t in m.identities[1].templates if t.camera_id=='b']) == 2
     assert m.observe('c',3,side,10.).global_id == 1
+
+
+def test_calibrated_pair_requires_geometry_for_active_cross_view_match():
+    existing, linker = setup()
+    matcher = GlobalAssociator(existing.cfg, calibrated_pair=("a", "b"))
+    embedding = np.array([1.0, 0.0])
+    first = matcher.observe("a", 1, embedding, 1.0)
+    assert matcher.observe("b", 9, embedding, 1.0).status == "uncertain"
+
+    for time in (1.0, 1.2):
+        linker.update(
+            [p("a", time, (1, 25)), p("b", time, (9, 25))],
+            ("a", "b"), {}, matcher,
+        )
+    assert matcher.observe("b", 9, embedding, 1.2).global_id == first.global_id
+
+
+def test_calibrated_pair_expires_stale_appearance_but_keeps_recent_same_view():
+    cfg = Settings(
+        sources=(Source("a", "file", "a.mp4"), Source("b", "file", "b.mp4")),
+        transitions=(Transition("a", "b", max_seconds=8, overlap=True),
+                     Transition("b", "a", max_seconds=8, overlap=True)),
+        min_confirm_samples=1,
+    )
+    matcher = GlobalAssociator(cfg, calibrated_pair=("a", "b"))
+    embedding = np.array([1.0, 0.0])
+    first = matcher.observe("a", 1, embedding, 1.0)
+    matcher.link_overlap(("a", 1), ("b", 2), 1.0, {})
+    matcher.observe("a", 1, embedding, 6.0)
+
+    assert matcher.observe("a", 3, embedding, 10.0).global_id == first.global_id
+    assert matcher.observe("b", 4, embedding, 19.0).global_id != first.global_id

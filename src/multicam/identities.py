@@ -49,8 +49,9 @@ class Association:
 
 class GlobalAssociator:
     """Single owner of all global identities; call from one processing thread."""
-    def __init__(self, config: Settings):
+    def __init__(self, config: Settings, calibrated_pair: tuple[str, str] | None = None):
         self.cfg = config
+        self.calibrated_pair = frozenset(calibrated_pair or ())
         self.next_gid = 1
         self.identities: dict[int, Identity] = {}
         self.track_to_gid: dict[tuple[str, int], int] = {}
@@ -79,8 +80,17 @@ class GlobalAssociator:
             return False
         elapsed = now - previous_ts
         if t.overlap:
-            return (-self.cfg.active_track_ttl_seconds <= elapsed <= t.max_seconds)
+            if frozenset((previous_cam, cam)) == self.calibrated_pair:
+                elapsed = now - max(previous_ts, person.last_seen.get(cam, previous_ts))
+            return -self.cfg.active_track_ttl_seconds <= elapsed <= t.max_seconds
         return t.min_seconds <= elapsed <= t.max_seconds
+
+    def _requires_geometry(self, person: Identity, cam: str, now: float) -> bool:
+        return any(
+            frozenset((other, cam)) == self.calibrated_pair
+            and abs(now - seen) < self.cfg.active_track_ttl_seconds
+            for other, (_, seen) in person.current_tracks.items()
+        )
 
     def _score(self, embedding: np.ndarray, person: Identity) -> float:
         if not person.templates:
@@ -111,6 +121,8 @@ class GlobalAssociator:
         second = candidates[1][0] if len(candidates) > 1 else -1.0
         threshold = self.cfg.same_camera_threshold if gid > 0 and cam in self.identities[gid].last_seen else self.cfg.cross_camera_threshold
         if best >= threshold:
+            if self._requires_geometry(self.identities[gid], cam, now):
+                return Association(None, "uncertain", best)
             if second > -1 and best - second < self.cfg.ambiguity_margin:
                 return Association(None, "uncertain", best)
             return Association(gid, "confirmed", best)

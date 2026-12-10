@@ -60,8 +60,8 @@ class Timeline:
 
 class Replay:
     def __init__(self):
-        transitions = [Transition("Hall", "HallSide", overlap=True),
-                       Transition("HallSide", "Hall", overlap=True)]
+        transitions = [Transition("Hall", "HallSide", max_seconds=8, overlap=True),
+                       Transition("HallSide", "Hall", max_seconds=8, overlap=True)]
         for hall in ("Hall", "HallSide"):
             transitions.extend((Transition(hall, "Passage", 3, 120),
                                 Transition("Passage", hall, 3, 120)))
