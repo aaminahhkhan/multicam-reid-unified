@@ -109,6 +109,15 @@ class GlobalAssociator:
         supported = [similarity_band(v, 2) for v in views.values() if len(v) >= 2]
         return max([similarity_band(person.templates), *supported])
 
+    def _threshold(self, person: Identity, cam: str) -> float:
+        if person.last_seen:
+            latest = max(person.last_seen, key=person.last_seen.__getitem__)
+            transition = self.transitions.get((latest, cam))
+            if transition is not None and transition.appearance_threshold is not None:
+                return transition.appearance_threshold
+        return (self.cfg.same_camera_threshold if cam in person.last_seen
+                else self.cfg.cross_camera_threshold)
+
     def _choose(self, embedding: np.ndarray, cam: str, tid: int, now: float) -> Association:
         candidates = []
         for person in self.identities.values():
@@ -119,7 +128,8 @@ class GlobalAssociator:
         candidates.sort(reverse=True)
         best, gid = candidates[0] if candidates else (-1.0, -1)
         second = candidates[1][0] if len(candidates) > 1 else -1.0
-        threshold = self.cfg.same_camera_threshold if gid > 0 and cam in self.identities[gid].last_seen else self.cfg.cross_camera_threshold
+        threshold = (self._threshold(self.identities[gid], cam) if gid > 0
+                     else self.cfg.cross_camera_threshold)
         if best >= threshold:
             if self._requires_geometry(self.identities[gid], cam, now):
                 return Association(None, "uncertain", best)

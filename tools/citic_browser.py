@@ -8,7 +8,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import shutil
-import sys
 import tempfile
 import threading
 import time
@@ -59,15 +58,18 @@ class Timeline:
 
 
 class Replay:
-    def __init__(self):
+    def __init__(self, clips_dir=ROOT, passage_video="PF.mp4"):
+        self.clips_dir = Path(clips_dir).resolve()
+        self.camera_files = {**CAMERAS, "Passage": passage_video}
+        self.recording = f"{self.clips_dir.name} / {passage_video}"
         transitions = [Transition("Hall", "HallSide", max_seconds=8, overlap=True),
                        Transition("HallSide", "Hall", max_seconds=8, overlap=True)]
         for hall in ("Hall", "HallSide"):
             transitions.extend((Transition(hall, "Passage", 3, 120),
                                 Transition("Passage", hall, 3, 120)))
         self.cfg = Settings(
-            sources=tuple(Source(camera, "file", str(ROOT / clip), fps=REPLAY_FPS)
-                          for camera, clip in CAMERAS.items()),
+            sources=tuple(Source(camera, "file", str(self.clips_dir / clip), fps=REPLAY_FPS)
+                          for camera, clip in self.camera_files.items()),
             transitions=tuple(transitions), detector_imgsz=480,
             detector_weights=str(ROOT / "yolo11n.pt"),
             reid_checkpoint=str(ROOT / "osnet-upstream.pth"),
@@ -75,7 +77,7 @@ class Replay:
         )
         self.lock = threading.Lock()
         self.stop = threading.Event()
-        self.state = {"status": "Ready"}
+        self.state = {"status": "Ready", "recording": self.recording}
         self.preview = None
         self.staged = None
         self.models = None
@@ -85,15 +87,19 @@ class Replay:
         engine = None
         folder = None
         try:
-            folder = Path(tempfile.mkdtemp(prefix=".pending-", dir=ROOT))
             for source in self.cfg.sources:
                 capture = captures[source.id] = cv2.VideoCapture(source.uri)
                 if not capture.isOpened() or abs(capture.get(cv2.CAP_PROP_FPS) - FPS) > .01:
                     raise RuntimeError(f"{source.id} is unavailable or does not run at {FPS} fps")
-            counts = {int(capture.get(cv2.CAP_PROP_FRAME_COUNT)) for capture in captures.values()}
-            if len(counts) != 1 or min(counts) <= 0:
+            counts = {camera: int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+                      for camera, capture in captures.items()}
+            count = counts["Hall"]
+            # The publisher's Capture 3 PC view has one extra frame at the end.
+            aligned_tail = (self.camera_files["Passage"] == "PC.mp4"
+                            and counts["HallSide"] == count and counts["Passage"] == count + 1)
+            if count <= 0 or (len(set(counts.values())) != 1 and not aligned_tail):
                 raise RuntimeError("The recordings must have matching nonzero frame counts")
-            count = counts.pop()
+            folder = Path(tempfile.mkdtemp(prefix=".pending-", dir=self.clips_dir))
             if self.models is None:
                 self.models = SharedModels(self.cfg)
             engine = Runner(replace(self.cfg, output_dir=str(folder)), models=self.models,
@@ -147,12 +153,23 @@ class Replay:
                             raise RuntimeError(f"{camera} export failed verification")
                     finally:
                         video.release()
+                manifest = {
+                    "recording": self.clips_dir.name,
+                    "source_files": self.camera_files,
+                    "source_frame_counts": counts,
+                    "frame_sets": expected,
+                    "output_fps": REPLAY_FPS,
+                    "detector_input_size": self.cfg.detector_imgsz,
+                }
+                (folder / "run.json").write_text(json.dumps(manifest, indent=2) + "\n",
+                                                 encoding="utf-8")
             with self.lock:
                 if self.stop.is_set():
                     self.state["status"] = "Stopped"
                 else:
                     self.staged, folder = folder, None
-                    self.state["status"] = "Finished"
+                    elapsed = time.monotonic() - start
+                    self.state.update(status="Finished", elapsed_seconds=round(elapsed, 1))
         except Exception as error:
             with self.lock:
                 self.state.update(status="Error", error=str(error))
@@ -171,7 +188,7 @@ class Replay:
             if name == "/start" and status not in {"Loading models", "Running", "Stopping"}:
                 if self.staged is not None:
                     raise ValueError("Save or discard the finished run before starting another.")
-                self.state = {"status": "Loading models"}
+                self.state = {"status": "Loading models", "recording": self.recording}
                 self.preview = None
                 self.stop.clear()
                 threading.Thread(target=self.run, daemon=True).start()
@@ -179,7 +196,7 @@ class Replay:
                 self.stop.set()
                 self.state["status"] = "Stopping"
             elif name == "/save" and self.staged is not None:
-                saved = ROOT / "saved"
+                saved = self.clips_dir / "saved"
                 saved.mkdir(exist_ok=True)
                 stamp = time.strftime("%Y%m%d-%H%M%S")
                 destination = saved / f"CITIC-{stamp}-{self.staged.name.removeprefix('.pending-')}"
@@ -210,7 +227,7 @@ button:disabled{opacity:.45}.labels{display:grid;grid-template-columns:repeat(3,
 </head>
 <body>
 <h1>CITIC three-camera replay</h1>
-<p>CITIC-MTMC Capture 1 · synchronized recordings · five analyzed frames per second per camera</p>
+<p>Synchronized CITIC-MTMC recordings · five analyzed frames per second per camera</p>
 <button id="start">Run live test</button><button id="stop" disabled>Stop</button>
 <button id="save" disabled>Save Output</button><button id="discard" disabled>Discard</button>
 <button id="full">Full screen</button>
@@ -239,7 +256,8 @@ async function poll(){
         controls.stop.disabled = actionPending || !['Loading models','Running'].includes(run.status);
         controls.save.disabled = controls.discard.disabled = actionPending || !finished;
         const progress = run.frame ? ' | ' + run.seconds.toFixed(1) + ' s | ' + run.frame + '/' + run.total + ' frame sets' : '';
-        status.textContent = (run.error || run.status) + progress + (run.saved ? ' | ' + run.saved : '');
+        const recording = run.recording ? ' | ' + run.recording : '';
+        status.textContent = (run.error || run.status) + recording + progress + (run.saved ? ' | ' + run.saved : '');
         for (const camera of ['Hall','HallSide','Passage']) {
             document.getElementById(camera).textContent = run.frame ? (run.ids[camera]?.join(', ') || 'No global ID') : '--';
         }
@@ -327,13 +345,15 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    from torchreid.reid import utils
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8770)
+    parser.add_argument("--clips-dir", type=Path, default=ROOT,
+                        help="Directory with synchronized HallWide.mp4, HallSeg.mp4 and PF.mp4")
+    parser.add_argument("--passage", choices=("PF.mp4", "PC.mp4"), default="PF.mp4",
+                        help="Synchronized CITIC passageway view to use as the third camera")
     args = parser.parse_args()
-    sys.modules.setdefault("torchreid.utils", utils)
     torch.set_num_threads(2)
-    with ThreadingHTTPServer(("127.0.0.1", args.port), partial(Handler, replay=Replay())) as server:
+    with ThreadingHTTPServer(("127.0.0.1", args.port),
+                             partial(Handler, replay=Replay(args.clips_dir, args.passage))) as server:
         print(f"CITIC viewer listening at http://127.0.0.1:{args.port}/", flush=True)
         server.serve_forever()

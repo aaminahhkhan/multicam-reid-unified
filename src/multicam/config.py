@@ -28,6 +28,7 @@ class Transition:
     min_seconds: float = 0.0
     max_seconds: float = 900.0
     overlap: bool = False
+    appearance_threshold: float | None = None
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,8 @@ class Settings:
                 raise ValueError(f"Unknown/invalid transition: {t.source} -> {t.destination}")
             if t.min_seconds < 0 or t.max_seconds < t.min_seconds:
                 raise ValueError("Transition time ranges must be nonnegative and ordered")
+            if t.appearance_threshold is not None and not 0 < t.appearance_threshold <= 1:
+                raise ValueError("Transition appearance threshold must be in (0, 1]")
         if not 1 <= self.batch_size <= 8:
             raise ValueError("batch_size must be between 1 and 8")
         if self.reid_every_n_frames < 1 or self.min_confirm_samples < 1:

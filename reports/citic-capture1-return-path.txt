@@ -1,0 +1,18 @@
+  7.40 s Hall     volunteer 1 G0001
+  7.40 s HallSide volunteer 1 G0001
+ 40.20 s Hall     volunteer 2 G0002
+ 40.20 s HallSide volunteer 2 G0002
+ 50.00 s Hall     volunteer 2 G0002
+ 68.00 s Passage  volunteer 1 G0003
+ 81.20 s Passage  volunteer 1 missed
+ 81.20 s Passage  volunteer 2 G0002
+ 83.80 s Passage  volunteer 1 G0003
+113.20 s Passage  volunteer 2 G0005
+132.40 s Hall     volunteer 1 G0003
+137.20 s Hall     volunteer 1 G0003
+137.20 s HallSide volunteer 1 G0003
+167.80 s Hall     volunteer 2 G0002
+167.80 s HallSide volunteer 2 G0002
+Checkpoints: 15 | assigned: 14 | missed: 1 | unassigned: 0 | ambiguous: 0
+Volunteers with split IDs: {'1': ['G0001', 'G0003'], '2': ['G0002', 'G0005']}
+IDs assigned to multiple volunteers: none

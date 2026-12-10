@@ -66,3 +66,20 @@ def test_untrained_track_stays_pending():
     assert m.observe('a', 1, A, 100).global_id is None
     assert m.observe('a', 1, A, 100).global_id is None
     assert m.observe('a', 1, A, 100).global_id == 1
+
+
+def test_return_threshold_is_directional_and_requires_travel_time():
+    matcher = GlobalAssociator(cfg(transitions=(
+        Transition("a", "b", 30, 120, appearance_threshold=0.61),
+        Transition("b", "a", 30, 120),
+    )))
+    incoming = np.array([0.62, np.sqrt(1 - 0.62 ** 2), 0.0])
+    departed = sample(matcher, "a", 1, A, 10)
+    recent = sample(matcher, "a", 2, incoming, 30)
+
+    assert sample(matcher, "b", 3, incoming, 50).global_id == departed.global_id
+    assert recent.global_id != departed.global_id
+
+    reverse = GlobalAssociator(matcher.cfg)
+    departed_reverse = sample(reverse, "b", 1, A, 10)
+    assert sample(reverse, "a", 2, incoming, 50).global_id != departed_reverse.global_id

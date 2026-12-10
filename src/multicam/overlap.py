@@ -26,10 +26,11 @@ class CalibratedOverlap:
         return positions
 
     def update(self, observed, pair, embeddings, matcher):
+        """Link known IDs and return the validated peers for new confirmations."""
         a, b = pair
         frames = {p.camera_id: (p, tracks) for p, tracks in observed}
         if a not in frames or b not in frames:
-            return
+            return {}
         pa, ta = frames[a]
         pb, tb = frames[b]
         now = max(pa.timestamp, pb.timestamp)
@@ -37,11 +38,12 @@ class CalibratedOverlap:
         self.last_time = now
         if abs(pa.timestamp - pb.timestamp) > self.max_skew:
             self.previous = {}
-            return
+            return {}
         aa = self._points(pa, ta, self.camera_a)
         bb = self._points(pb, tb, self.camera_b)
         ds = {(i,j): float(np.linalg.norm(x-y)) for i,x in aa.items() for j,y in bb.items()}
         matches = {}
+        peers = {}
         for (i,j), d in ds.items():
             if d > self.radius or any(other < d+self.margin for (ii,jj),other in ds.items()
                                      if (i==ii or j==jj) and (i,j)!=(ii,jj)):
@@ -49,5 +51,9 @@ class CalibratedOverlap:
             old = self.previous.get((i,j),0) if prior is not None and 0 < now-prior <= .5 else 0
             matches[i,j] = old + 1
             if old:
-                matcher.link_overlap((a,i), (b,j), now, embeddings)
+                first, second = (a, i), (b, j)
+                matcher.link_overlap(first, second, now, embeddings)
+                peers[first] = (second, now)
+                peers[second] = (first, now)
         self.previous = matches
+        return peers

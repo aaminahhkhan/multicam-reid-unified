@@ -30,7 +30,7 @@ class SharedModels:
     def __init__(self, settings: Settings):
         # Load the heavy models ONCE, never one copy per camera.
         from ultralytics import YOLO
-        from torchreid.utils import FeatureExtractor
+        from torchreid.reid.utils import FeatureExtractor
 
         ckpt = Path(settings.reid_checkpoint)
         if not ckpt.is_file():

@@ -116,21 +116,26 @@ class Runner:
         if crops and len(embeddings_by_track) != len(crops):
             raise RuntimeError("ReID extractor returned wrong number of vectors")
 
+        peers = {}
         if self.overlap is not None:
             self.associator.forget_stale_tracks(max(p.timestamp for p in packets))
             pair, linker = self.overlap
-            linker.update(observed, pair, embeddings_by_track, self.associator)
+            peers = linker.update(observed, pair, embeddings_by_track, self.associator)
 
         for p, local in observed:
             labels = {}
             self.associator.forget_stale_tracks(p.timestamp)
             for o in local:
-                vec = embeddings_by_track.get((p.camera_id, o.local_id))
+                key = (p.camera_id, o.local_id)
+                vec = embeddings_by_track.get(key)
                 decision = self.associator.observe(p.camera_id, o.local_id, vec, p.timestamp)
                 if decision.global_id is None:
                     labels[o.local_id] = decision.status
                 else:
                     labels[o.local_id] = f"G{decision.global_id:04d}"
+                    if key in peers:
+                        peer, timestamp = peers[key]
+                        self.associator.link_overlap(key, peer, timestamp, embeddings_by_track)
                 if self.history is not None:
                     self.history.record(p.timestamp, p.camera_id, o.local_id, decision.global_id,
                                         decision.status, decision.confidence, o.bbox)
