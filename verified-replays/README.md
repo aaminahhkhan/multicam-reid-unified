@@ -7,3 +7,7 @@ The videos adapt the **CITIC-MTMC dataset** by Ángel Carro-Lagoa, Valentín Bar
 ## Capture 3 PF
 
 The combined video passed 28 labeled checks, including the previously missed return split at 150.40 s and 152.80 s. The checks included 26 tracked detections and two interpolated boxes. Both volunteers kept their IDs across the audited points. The combined video fully decoded through 2,047 frames. [Video](capture-3-pf/three-camera.mp4) · [Audit](capture-3-pf/checkpoint-audit.csv) · [Manifest](capture-3-pf/manifest.json)
+
+## Capture 1 PF
+
+All 15 labeled checks were tracked detections. Both volunteers kept separate, consistent IDs at the audited points. HallWide, HallSeg, PF, and the combined video each fully decoded through 2,159 frames. [Video](capture-1-pf/three-camera.mp4) · [Audit](capture-1-pf/checkpoint-audit.csv) · [Manifest](capture-1-pf/manifest.json)
