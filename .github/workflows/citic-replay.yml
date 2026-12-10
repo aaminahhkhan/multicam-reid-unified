@@ -19,10 +19,11 @@ jobs:
   replay:
     runs-on: ubuntu-latest
     timeout-minutes: 25
-    env:
-      YOLO_CONFIG_DIR: ${{ runner.temp }}/ultralytics
-      MPLCONFIGDIR: ${{ runner.temp }}/matplotlib
     steps:
+      - name: Configure runner-local caches
+        run: |
+          printf 'YOLO_CONFIG_DIR=%s/ultralytics\nMPLCONFIGDIR=%s/matplotlib\n' \
+            "$RUNNER_TEMP" "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
