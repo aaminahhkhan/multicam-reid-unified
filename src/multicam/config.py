@@ -18,6 +18,7 @@ class Source:
     fps: float = 8.0
     loop: bool = False
     offset_seconds: float = 0.0
+    trim_start_seconds: float = 0.0  # skip this much video before the shared replay time zero
 
 
 @dataclass(frozen=True)
@@ -47,12 +48,16 @@ class Settings:
     reid_min_crop_height: int = 64
     reid_min_crop_width: int = 28
     min_confirm_samples: int = 3
+    min_consensus_similarity: float = 0.82  # agreement among samples before assigning an ID
+    track_conflict_threshold: float = 0.50  # suspect switched identity on sustained mismatch
+    track_conflict_patience: int = 3
     cross_camera_threshold: float = 0.75
     same_camera_threshold: float = 0.78
     ambiguity_margin: float = 0.08
     uncertainty_band: float = 0.05
     template_update_min_similarity: float = 0.70
     active_track_ttl_seconds: float = 3.0
+    simultaneous_window_seconds: float = 0.75  # recent sightings are treated as simultaneous
     max_templates: int = 8
     gallery_ttl_seconds: float = 7200.0
     save_events: bool = True
@@ -61,6 +66,7 @@ class Settings:
     save_videos: bool = False
     preview: bool = True
     preview_tile_width: int = 400
+    replay_start_delay_seconds: float = 1.0  # allow file decoders to open before shared time zero
 
     def validate(self) -> None:
         if not 1 <= len(self.sources) <= 8:
@@ -75,6 +81,12 @@ class Settings:
                 raise ValueError(f"Unsupported source kind: {src.kind}")
             if src.fps <= 0 or src.fps > 120:
                 raise ValueError(f"Invalid fps for {src.id}")
+            if not -86400 <= src.offset_seconds <= 86400:
+                raise ValueError(f"Invalid offset_seconds for {src.id}")
+            if src.trim_start_seconds < 0 or src.trim_start_seconds > 86400:
+                raise ValueError(f"Invalid trim_start_seconds for {src.id}")
+            if src.kind != "file" and src.trim_start_seconds:
+                raise ValueError(f"trim_start_seconds is supported only for file sources ({src.id})")
             if src.kind == "webcam" and not isinstance(src.uri, int):
                 raise ValueError(f"Webcam {src.id} uri must be an integer index")
             if src.kind != "webcam" and not isinstance(src.uri, str):
@@ -90,8 +102,16 @@ class Settings:
             raise ValueError("ReID frequency and sample count must be positive")
         if self.max_templates < 1 or self.active_track_ttl_seconds < 0:
             raise ValueError("Invalid identity retention values")
+        if self.simultaneous_window_seconds < 0:
+            raise ValueError("simultaneous_window_seconds must be nonnegative")
         if self.gallery_ttl_seconds <= 0:
             raise ValueError("gallery_ttl_seconds must be positive")
+        if not 0 < self.track_conflict_threshold <= 1 or self.track_conflict_patience < 1:
+            raise ValueError("Invalid track_conflict_threshold / track_conflict_patience")
+        if not 0 < self.min_consensus_similarity <= 1:
+            raise ValueError("min_consensus_similarity must be in (0, 1]")
+        if not 0 <= self.replay_start_delay_seconds <= 30:
+            raise ValueError("replay_start_delay_seconds must be between 0 and 30")
         for name in ("cross_camera_threshold", "same_camera_threshold", "template_update_min_similarity"):
             if not 0 < getattr(self, name) <= 1:
                 raise ValueError(f"{name} must be in (0, 1]")

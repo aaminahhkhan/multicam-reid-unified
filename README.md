@@ -33,6 +33,82 @@ For research footage, [CITIC-MTMC](https://github.com/GTEC-UDC/citic-mtmc-datase
 
 **Verified so far:** the offline tests and local eight-file synthetic test verified concurrent capture and dispatch. The synthetic test uses model stand-ins. Real overlapping-view accuracy, real room-to-room matching, phone recording alignment, and throughput with eight real feeds have not been verified. The current file reader paces recordings independently at their native rate; the shared scene timeline is a test requirement, not a claim that the app automatically synchronizes phone footage. Use pre-aligned files for now.
 
+## Improvements: accuracy safeguards and synchronized replay
+
+The pipeline now has extra protection against false global IDs and inconsistent
+recording timestamps:
+
+- **Shared playback clock:** All recorded sources use one replay time zero, even when
+  their video decoders start at slightly different moments. Frames from old footage
+  are skipped when processing falls behind, to avoid displaying stale images.
+- **Clip alignment:** For each `kind: file` source, set `trim_start_seconds` to
+  remove the initial seconds recorded before the shared marker. Example: if camera
+  B recorded 3.25 seconds before the marker and camera A begins at the marker,
+  set camera B's `trim_start_seconds: 3.25`. This aligns scene time. By contrast,
+  `offset_seconds` changes matching timestamps **without** aligning video frames.
+- **Conservative matching:** Different thresholds for cross-camera and same-camera
+  matches, ambiguity checks, and explicit overlap/travel-time constraints.
+  The new `simultaneous_window_seconds` is separate from how long a lost local
+  track is retained, so a real two-second room handoff isn't rejected by a
+  three-second tracking grace period.
+- **Appearance checks:** Multiple ReID feature samples must be consistent before
+  a new global ID is assigned. Expired tentative tracks cannot reuse stale samples.
+  Persistent feature disagreement suppresses an old global-ID label rather than
+  confidently displaying it after a possible identity switch.
+- **Uncertainty is intentional:** An unclear match may remain `pending` or
+  `uncertain` rather than falsely claiming the same person was found.
+
+Example of a synchronized two-camera recording with a measured travel gap:
+
+```yaml
+sources:
+  - {id: hall, kind: file, uri: samples/hall.mp4, fps: 8, trim_start_seconds: 0}
+  - {id: passage, kind: file, uri: samples/passage.mp4, fps: 8, trim_start_seconds: 3.25}
+transitions:
+  - {source: hall, destination: passage, min_seconds: 2, max_seconds: 30}
+replay_start_delay_seconds: 1.0
+min_consensus_similarity: 0.82
+simultaneous_window_seconds: 0.75
+track_conflict_threshold: 0.50
+track_conflict_patience: 3
+```
+
+For *overlapping* views, configure both directed edges with `overlap: true` and
+`min_seconds: 0`. **All matching thresholds are preliminary defaults; they are
+not calibrated accuracy guarantees.** Only recorded files currently share a scene
+replay clock; real feeds use their acquisition timestamps.
+
+### Measure actual false merges and false splits
+
+The project now includes an evaluation tool that compares the tracked global IDs
+against a small hand-labeled CSV. Record an authorized two-camera test, run the
+app with `save_events: true`, and label its local tracks by anonymous volunteer ID:
+
+```csv
+camera_id,local_id,person_id
+hall,1,volunteer_A
+passage,7,volunteer_A
+hall,2,volunteer_B
+```
+
+Save it as `labels.csv`, then run:
+
+```bash
+python tools/evaluate_tracks.py --db outputs/events.db --labels labels.csv
+```
+
+The output reports cross-camera pairwise precision, recall, false merge pairs,
+false split pairs, unlabeled global IDs and track-ID changes. This is a **tracklet
+pairwise evaluation**, not frame-level IDF1 or HOTA. It is meaningful only if you
+label the tracks correctly, include different people as negative examples, and
+test on footage not used for threshold tuning.
+
+**Test coverage:** 27 local offline tests, including real OpenCV recording replay,
+a shared clock, simulated overlapping views, physically impossible encounters,
+uncertain features, valid handoffs, identity drift and metric calculations.
+The actual YOLO and ReID neural networks are still NOT exercised by this suite,
+and there are no measured real-person accuracy improvements yet.
+
 ## Architecture
 
 ```text
@@ -134,7 +210,7 @@ The `--check` command validates config without opening any cameras or loading AI
 PYTHONPATH=src python -m pytest -q
 ```
 
-The offline suite includes 14 tests: input configuration, bounded queues, global identity handoffs, impossible transitions, ambiguous similarities, eight-source dispatch and an eight-video OpenCV capture integration test.
+The offline suite includes 27 tests: configuration, bounded queues, global-ID handoffs, impossible and overlapping transitions, ambiguity, appearance consistency, synchronized source replay, labeled-track evaluation, eight-source dispatch, and eight-video OpenCV capture.
 
 **The actual YOLO/OSNet models are substituted with deterministic fakes in these tests.** Passing tests does not demonstrate real ReID accuracy or realtime eight-camera GPU throughput.
 

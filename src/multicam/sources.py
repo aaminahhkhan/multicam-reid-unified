@@ -15,6 +15,22 @@ from .config import Source
 LOG = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class ReplayClock:
+    """A single wall/media time zero shared by every recorded input in a run.
+
+    File frames are scheduled against the SAME monotonic start even when one
+    decoder opens later than another. Only pre-aligned recording clips should
+    share this clock; trim_start_seconds supplies per-file video alignment.
+    """
+    monotonic_start: float
+    wall_start: float
+
+    @classmethod
+    def after(cls, delay_seconds: float) -> "ReplayClock":
+        return cls(time.monotonic() + delay_seconds, time.time() + delay_seconds)
+
+
 @dataclass
 class Packet:
     camera_id: str
@@ -53,10 +69,16 @@ class LatestFrameBus:
             return [self.pending.pop(k) for k in keys]
 
 
-def capture_source(source: Source, bus: LatestFrameBus, stop: threading.Event) -> None:
+def capture_source(source: Source, bus: LatestFrameBus, stop: threading.Event,
+                   replay_clock: ReplayClock | None = None) -> None:
     """Read file/live stream/snapshot into the same Packet structure."""
     seq = 0
     backoff = 0.5
+    # When run standalone, use a clock local to the worker. Runner supplies one
+    # shared clock for ALL file feeds so their replay timestamps line up.
+    if source.kind == "file" and replay_clock is None:
+        replay_clock = ReplayClock.after(0.0)
+    replay_cycle_elapsed = 0.0
     try:
         while not stop.is_set():
             if source.kind == "snapshot":
@@ -95,9 +117,7 @@ def capture_source(source: Source, bus: LatestFrameBus, stop: threading.Event) -
             if not np.isfinite(native_fps) or native_fps < 1.0 or native_fps > 240.0:
                 native_fps = source.fps
             fps = source.fps  # desired inference samples per second
-            replay_start_monotonic = time.monotonic()
-            replay_start_wall = time.time()
-            next_live_emit = replay_start_monotonic
+            next_live_emit = time.monotonic()
             last_media_emit = -float("inf")
             decoded = 0
             try:
@@ -107,18 +127,26 @@ def capture_source(source: Source, bus: LatestFrameBus, stop: threading.Event) -
                         break
                     now = time.monotonic()
                     if source.kind == "file":
-                        # Follow the video's NATIVE timeline (e.g. 30fps), while sampling at
-                        # configured fps (e.g. 8fps); do not play a 30fps video in slow motion.
-                        media_seconds = decoded / native_fps
+                        # All files share replay_clock, including their timestamp origin.
+                        # trim_start_seconds aligns each recording to a common scene marker.
+                        assert replay_clock is not None
+                        scene_seconds = decoded / native_fps - source.trim_start_seconds
                         decoded += 1
-                        if media_seconds - last_media_emit < 1.0 / fps - 1e-6:
+                        if scene_seconds < -1e-6:
                             continue
-                        due = replay_start_monotonic + media_seconds
+                        scene_seconds = max(0.0, scene_seconds) + replay_cycle_elapsed
+                        if scene_seconds - last_media_emit < 1.0 / fps - 1e-6:
+                            continue
+                        due = replay_clock.monotonic_start + scene_seconds
+                        # Drop late frames to preserve scene time instead of showing old
+                        # footage as though it were happening right now.
+                        if now - due > max(2.0 / fps, 0.25):
+                            continue
                         stop.wait(max(0.0, due - now))
                         if stop.is_set():
                             break
-                        last_media_emit = media_seconds
-                        timestamp = replay_start_wall + media_seconds + source.offset_seconds
+                        last_media_emit = scene_seconds
+                        timestamp = replay_clock.wall_start + scene_seconds + source.offset_seconds
                     else:
                         # Live cameras are decoded continuously to drain stale frames, but
                         # inference only sees a user-configurable target frame rate.
@@ -133,6 +161,9 @@ def capture_source(source: Source, bus: LatestFrameBus, stop: threading.Event) -
             if source.kind == "file":
                 if not source.loop:
                     break
+                # Replayed loops must not jump backwards on the shared timeline.
+                # They can also distort identity evaluation; prefer loop: false.
+                replay_cycle_elapsed += max(0.0, decoded / native_fps - source.trim_start_seconds)
                 LOG.info("Looping file source %s", source.id)
                 continue
             LOG.warning("Camera %s stream ended; reconnecting", source.id)
