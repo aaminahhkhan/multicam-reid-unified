@@ -1,0 +1,52 @@
+# One pipeline, up to eight simultaneous sources. Replace all example addresses/paths.
+# File inputs are replayed at their configured fps so they can run alongside live streams.
+# Source types: file, rtsp, http_stream, webcam (integer index), snapshot (JPEG URL).
+sources:
+  - {id: cam1, kind: file, uri: samples/camera1.mp4, fps: 8}
+  - {id: cam2, kind: file, uri: samples/camera2.mp4, fps: 8}
+  - {id: cam3, kind: file, uri: samples/camera3.mp4, fps: 8}
+  - {id: cam4, kind: file, uri: samples/camera4.mp4, fps: 8}
+  - {id: cam5, kind: file, uri: samples/camera5.mp4, fps: 8}
+  - {id: cam6, kind: file, uri: samples/camera6.mp4, fps: 8}
+  - {id: cam7, kind: file, uri: samples/camera7.mp4, fps: 8}
+  - {id: cam8, kind: file, uri: samples/camera8.mp4, fps: 8}
+# You can mix e.g. {id: cam7, kind: rtsp, uri: 'rtsp://user:pass@host:554/stream', fps: 8}
+# with {id: cam8, kind: snapshot, uri: 'http://192.168.1.10:8080/shot.jpg', fps: 4}.
+
+# Add known camera adjacency rules when you have a physical site map.
+# Without these, identity matching relies only on appearance and is less trustworthy.
+# Edges are directional. Add the reverse edge separately if people move both ways.
+# For overlapping views, set overlap: true and min_seconds: 0.
+transitions: []
+
+# Detector file can be a local .pt or an Ultralytics-supported checkpoint name.
+detector_weights: yolo11n.pt
+detector_device: cpu   # change to '0' for NVIDIA CUDA GPU in Ultralytics
+batch_size: 8
+batch_wait_ms: 50
+detector_imgsz: 640
+detection_conf: 0.2
+
+# REQUIRED: trained person-ReID checkpoint, not generic ImageNet-only weights.
+reid_checkpoint: models/osnet_person_reid.pth
+reid_architecture: osnet_ain_x1_0
+reid_device: cpu       # change to cuda for NVIDIA CUDA GPU
+reid_every_n_frames: 3
+reid_min_crop_height: 64
+reid_min_crop_width: 28
+min_confirm_samples: 3
+cross_camera_threshold: 0.75
+same_camera_threshold: 0.78
+ambiguity_margin: 0.08
+uncertainty_band: 0.05
+template_update_min_similarity: 0.70
+active_track_ttl_seconds: 3.0
+gallery_ttl_seconds: 7200
+max_templates: 8
+
+preview: true
+preview_tile_width: 400
+save_videos: false
+save_events: true
+output_dir: outputs
+events_db: outputs/events.db
