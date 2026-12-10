@@ -1,0 +1,16 @@
+seconds,camera,volunteer,x,y,analyzed_seconds,local_id,global_id,status
+7.40,Hall,1,680,620,7.36,3,G0001,detected
+7.40,HallSide,1,265,280,7.36,1,G0001,detected
+40.20,Hall,2,840,480,40.16,6,G0004,detected
+40.20,HallSide,2,350,430,40.16,3,G0004,detected
+50.00,Hall,2,585,265,50.00,6,G0004,detected
+68.00,Passage,1,1190,220,68.00,1,G0001,detected
+81.20,Passage,1,1140,650,81.20,4,G0001,detected
+81.20,Passage,2,1180,280,81.20,3,G0004,detected
+83.80,Passage,1,1160,390,83.76,4,G0001,detected
+113.20,Passage,2,1180,395,113.20,7,G0004,detected
+132.40,Hall,1,680,275,132.40,7,G0001,detected
+137.20,Hall,1,460,510,137.20,7,G0001,detected
+137.20,HallSide,1,580,300,137.20,5,G0001,detected
+167.80,Hall,2,360,560,167.76,9,G0004,detected
+167.80,HallSide,2,520,250,167.76,9,G0004,detected
