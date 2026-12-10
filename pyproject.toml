@@ -16,6 +16,7 @@ dependencies = [
   "torch>=2.2",
   "torchvision>=0.17",
   "torchreid==0.2.5",
+  "tensorboard>=2.16,<3",
   "gdown>=5",
   "scipy>=1.11",
 ]

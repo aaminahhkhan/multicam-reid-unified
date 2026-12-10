@@ -1,7 +1,7 @@
 # FYP progress and handoff
 
 ## Workspace boundary
-Work only on the private multicam-reid-unified checkout: D:\dev\multicam-reid-unified. Keep FYP changes in a dedicated branch of aaminahhkhan/multicam-reid-unified. The user authorized GitHub pushes on 2026-12-10.
+Current Capture 3 work is in the Codex Cloud checkout at `/workspace/multicam-reid-unified`, on `codex/three-camera-reid`, starting at `8502fcf38c57ca3331fae49107d15d1538f27d4f`. This session keeps edits and artifacts in Cloud. The Windows paths below document prior work.
 
 ## What the project must do
 - Process synchronized camera feeds concurrently, paced by the original recording clock.
@@ -62,3 +62,43 @@ The full CITIC Capture 1 replay processed 864 synchronized samples per camera th
 The reported reuse of G0001 at 7.4 and 40.2 s is resolved in this replay. The return-path split remains open. These are labeled checkpoint observations. Full-clip identity metrics, additional sequences, and live three-camera validation are pending.
 
 See reports/citic-three-camera-8ee6d38-checkpoints.csv for sampled tracker rows. The three annotated MP4s and complete timeline are on D: under outputs/citic-handoff/saved/CITIC-20261210-175611-o0ewbh11.
+
+## Capture 3 Cloud replay
+
+- Reconstructed the PF and PC checkpoint references from the project handoff. The replay reads the reference only after local tracking and global association complete. The publisher ground truth is stored alongside the recordings and stays outside the tracker.
+- Downloaded only HallWide, HallSeg, PF, PC and `capture3_gt.mot.txt` from the [publisher ZIP](https://zenodo.org/records/17512043) using HTTP ranges. Checked the ZIP CRC for each file. Hall calibration matches the [publisher map files](https://github.com/GTEC-UDC/citic-mtmc-dataset/tree/7b2f3a6/map_config).
+- Cloud source metadata shows 25 fps and a common zero start. Each replay uses 4,094 source frames and analyzes every second frame, giving 2,047 analyzed frames per camera at 12.5 fps. PC has an extra source frame at index 4,094, outside the shared span. Checkpoint ties use the earlier analyzed frame.
+- Both runs use [Ultralytics YOLO11n](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.pt) at input size 480 and upstream [OSNet-AIN x1.0 trained on MSMT17 with `combineall=True`](https://kaiyangzhou.github.io/deep-person-reid/MODEL_ZOO#msmt17-combinealltrue---market1501--dukemtmc-reid). The checkpoint SHA-256 is `8a07e8da38946f7cee37f4561617bf8b6d2fe8f3a4027852893ea092e46d919f`. The original Windows checkpoint's hash is unavailable. Cloud uses Ultralytics 8.4.232, PyTorch 2.15.0+cpu, torchreid 0.2.5, OpenCV 4.14.0.94 and Supervision 0.30.9.
+- The replay uses one ByteTrack instance per camera and reconciles complete local tracklets after inference. Consecutive, unambiguous Hall floor projections take priority. Appearance links require plausible travel times and group-wide conflict checks. Same-track box interpolation is limited to bracketed gaps of at most 0.80 s and marked in the timeline and overlays.
+- From the Cloud checkout, run `.venv/bin/python tools/replay_citic_capture3.py PF` or `.venv/bin/python tools/replay_citic_capture3.py PC`. Keep these runs sequential to use one three-feed configuration at a time. The default data and weight directories are `outputs/capture3/data` and `outputs/capture3/weights`. Failed audits produce CSV and JSON diagnostics. Passing videos are staged temporarily and promoted only after FFmpeg decodes all three to the expected frame count.
+
+The first PF audit assigned stable IDs at 23 checkpoints. The 65.00 s checkpoint fell on analyzed time 64.96 s inside local PF track 1's 64.56–65.36 s gap. Inspection of the source frames confirmed the same volunteer remained visible and followed the interpolated box through the gap. The Cloud replay therefore caps same-track interpolation at 0.80 s. The initial failed audit remains in `outputs/capture3/diagnostics/PF-initial`.
+
+The first PC inference process crashed after reporting source frame 4,000, before writing an audit. Subsequent integrity checks found an unreadable OpenCV binary and invalid CRCs for the local PC and PF copies. The original versions and bytes were restored from upstream, including the trained OSNet checkpoint, which also failed its original SHA-256. The replay now saves intermediate tracker and calibration state for recovery and verifies source and model hashes around inference.
+
+### PF result
+
+PF passed 24 of 24 checkpoints with 23 detections and one interpolation. Volunteer 1 held G0001 and volunteer 2 held G0004 through the early Hall observations, passageway and Hall return at 144.96 s and 154.96 s, respectively. No checkpoint had a missing box, unassigned track, ambiguous match, ID split or false merge. FFmpeg decoded all 2,047 frames of each of HallWide.mp4, HallSeg.mp4 and PF.mp4. Encoded box overlays were checked at all 24 audit rows. The MP4s, audit, timeline, association decisions and manifest are in `outputs/capture3/passing/PF`.
+
+### PC result
+
+The completed full PC baseline found 26 of 27 boxes. Volunteer 2 missed at PC 38.00 s and split between G0004 in the early Hall and return-leg PC views and G0008 in the outbound PC and final Hall view. The offline refinement with `--refine-pc` used the same YOLO11n weights and 480 input size on the far corridor crop (1100, 0, 1536, 600). It incorporated supplemental boxes inside the published PC floor polygon and tracked the combined observations. The three synchronized recordings were read at the same frame indices, with Hall tracking evidence retained from the baseline. The refinement recovered the 38.00 s box as a real detection and found all 27 boxes.
+
+| Volunteer | Hall start | PC outbound | PC return leg | Hall return |
+| --- | --- | --- | --- | --- |
+| 1 | G0001 | G0001 | G0001 at 126.00 and 132.00 s | G0001 at 144.96 s |
+| 2 | G0004 | G0009 at 32.96, 38.00, 42.96 and 46.96 s | G0004 at 142.00 and 148.96 s | G0009 at 154.96 s |
+
+The refined run had one volunteer with split IDs and zero missed boxes, unassigned tracks, ambiguous matches, checkpoint false merges or checkpoint interpolations. Source-frame inspection showed volunteer 2 in both HallWide and PC at sampled times between 28.96 and 30.16 s on the outbound leg and between 150.40 and 153.04 s on return. Matching the concurrent tracklets would violate the required nonoverlapping-camera model. The same frame grid and topology were retained. The refined audit and `topology-evidence.csv` are in `outputs/capture3/diagnostics/PC`. The baseline audit is in `outputs/capture3/diagnostics/PC-baseline`. PC failed identity acceptance, so only its diagnostics were retained.
+
+All 27 automated tests passed in Cloud. The tracklet reconciliation and PC refinement run offline. The separate same-camera reacquisition change is covered by an automated regression. Physical three-camera synchronization, live handoffs, accuracy and throughput remain unverified.
+
+### PF video follow-up
+
+The PF pass applies to the 24 reference checkpoints. Full-video spot checks found a HallWide ID split outside those checkpoints near 150 s. The returning volunteer shown as G0001 in HallSeg appears with G0008 along the left edge of HallWide. The HallWide timeline contains G0008 from 150.08 through 154.96 s. Treat full-replay identity continuity as open.
+
+### Clipped Hall views and repository replays
+
+The offline replay now accepts a partially clipped Hall track when its floor projection agrees with a clear view over several observations and no competing track is close. It also rejects Hall tracks whose projected feet stay outside the calibrated visible floor. These changes address the return split and several reflected boxes. The expanded Capture 3 PF audit includes both Hall views at 150.40 s and 152.80 s. Capture 1 provides a separate synchronized recording for validation.
+
+The repository keeps combined videos under `verified-replays/` alongside their audits and manifests. The GitHub replay workflow publishes a combined Capture 1 video only when the replay produces a passing export.

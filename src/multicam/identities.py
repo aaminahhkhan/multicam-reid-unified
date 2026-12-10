@@ -79,9 +79,12 @@ class GlobalAssociator:
         if t is None:
             return False
         elapsed = now - previous_ts
-        if t.overlap:
+        local_ts = person.last_seen.get(cam)
+        if local_ts is not None and local_ts >= previous_ts:
             if frozenset((previous_cam, cam)) == self.calibrated_pair:
-                elapsed = now - max(previous_ts, person.last_seen.get(cam, previous_ts))
+                return -self.cfg.active_track_ttl_seconds <= now - local_ts <= t.max_seconds
+            return t.overlap or elapsed >= self.cfg.active_track_ttl_seconds
+        if t.overlap:
             return -self.cfg.active_track_ttl_seconds <= elapsed <= t.max_seconds
         return t.min_seconds <= elapsed <= t.max_seconds
 

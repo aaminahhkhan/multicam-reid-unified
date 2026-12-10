@@ -83,3 +83,11 @@ def test_return_threshold_is_directional_and_requires_travel_time():
     reverse = GlobalAssociator(matcher.cfg)
     departed_reverse = sample(reverse, "b", 1, A, 10)
     assert sample(reverse, "a", 2, incoming, 50).global_id != departed_reverse.global_id
+
+
+def test_local_track_reacquisition_uses_latest_sighting_after_travel_window():
+    matcher = GlobalAssociator(cfg(transitions=(Transition("a", "b", 3, 20),)))
+    departed = sample(matcher, "a", 1, A, 0)
+    assert sample(matcher, "b", 1, A, 10).global_id == departed.global_id
+    matcher.observe("b", 1, A, 26)
+    assert sample(matcher, "b", 2, A, 30).global_id == departed.global_id

@@ -43,8 +43,11 @@ jobs:
           from urllib.request import urlopen
           import zipfile
 
-          destination = Path("outputs/citic-handoff")
+          workspace = Path("outputs/hosted-capture1")
+          destination = workspace / "data"
+          weights = workspace / "weights"
           destination.mkdir(parents=True, exist_ok=True)
+          weights.mkdir(parents=True, exist_ok=True)
           remaining = {"HallWide.mp4", "HallSeg.mp4", "PF.mp4"}
 
           def download(url, target):
@@ -81,8 +84,8 @@ jobs:
           if remaining:
               raise SystemExit(f"Capture 1 files missing: {sorted(remaining)}; publisher files: {[e['key'] for e in files]}")
           download("https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.pt",
-                   destination / "yolo11n.pt")
-          reid = destination / "osnet-upstream.pth"
+                   weights / "yolo11n.pt")
+          reid = weights / "osnet-msmt17.pth"
           download("https://huggingface.co/kaiyangzhou/osnet/resolve/main/"
                    "osnet_ain_x1_0_msmt17_256x128_amsgrad_ep50_lr0.0015_coslr_b64_fb10_softmax_labsmth_flip_jitter.pth",
                    reid)
@@ -93,13 +96,14 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p hosted-results
-          python tools/replay_citic_return.py | tee hosted-results/replay.txt
-          run_dir="$(find outputs/citic-handoff/saved -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-          cp "$run_dir"/camera_*.mp4 "$run_dir"/identity-timeline.csv hosted-results/
-          python tools/audit_citic.py hosted-results/identity-timeline.csv --require-pass | tee hosted-results/checkpoint-audit.txt
+          python tools/replay_citic_capture3.py PF --capture 1 \
+            --workspace outputs/hosted-capture1 | tee hosted-results/replay.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: citic-capture1-three-camera
-          path: hosted-results/
+          path: |
+            hosted-results/
+            outputs/hosted-capture1/diagnostics/PF/
+            outputs/hosted-capture1/passing/PF/three-camera.mp4
           retention-days: 14
