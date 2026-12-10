@@ -1,6 +1,9 @@
 name: CITIC three-camera hosted replay
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/citic-replay.yml']
   push:
     branches: [codex/three-camera-reid]
     paths:
