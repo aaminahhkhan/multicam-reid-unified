@@ -47,3 +47,18 @@ For a readiness report, verify identities against labeled observations and repor
 The two Hall detections at 7.4 s are both volunteer 1. The two Hall detections at 40.2 s are both volunteer 2. The baseline incorrectly reused G0001 across those visits. The candidate change makes appearance-only matches wait for calibrated geometry while the paired view is active, and limits reuse across the Hall pair to eight seconds since the last sighting in either Hall view. Eight seconds is a provisional setting for CITIC Capture 1. Passageway transition windows are still 3–120 seconds.
 
 Chuchu, please share your live-test status here. Can the three physical feeds be run together, and which crossing or handoff cases have you already observed? Please include any split, missed detection, or false merge with its camera and timestamp so it can become a regression case.
+
+### Full replay result for 8ee6d38
+
+The full CITIC Capture 1 replay processed 864 synchronized samples per camera through 172.6 s. The replay verified the frame count and decoded the first and last frames of each annotated MP4 before saving. All 20 automated tests passed.
+
+| Time | Reference observation | Global IDs |
+| --- | --- | --- |
+| 7.4 s | Volunteer 1 in both Hall views | G0001 in both |
+| 40.2 s | Volunteer 2 in both Hall views | G0002 in both |
+| 50.0 s to 81.2 s | Volunteer 2 goes from Hall to Passageway | G0002 in both |
+| 137.2 s | Volunteer 1 returns to the Hall overlap | G0006 in both, split from G0001 earlier |
+
+The reported reuse of G0001 at 7.4 and 40.2 s is resolved in this replay. The return-path split remains open. These are labeled checkpoint observations. Full-clip identity metrics, additional sequences, and live three-camera validation are pending.
+
+See reports/citic-three-camera-8ee6d38-checkpoints.csv for sampled tracker rows. The three annotated MP4s and complete timeline are on D: under outputs/citic-handoff/saved/CITIC-20261210-175611-o0ewbh11.
