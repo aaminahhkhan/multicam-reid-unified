@@ -36,6 +36,7 @@ class Identity:
     templates: list[Template] = field(default_factory=list)
     last_seen: dict[str, float] = field(default_factory=dict)
     current_tracks: dict[str, tuple[int, float]] = field(default_factory=dict)
+    geometry_verified: bool = False
 
 
 @dataclass(frozen=True)
@@ -84,8 +85,19 @@ class GlobalAssociator:
     def _score(self, embedding: np.ndarray, person: Identity) -> float:
         if not person.templates:
             return -1.0
-        vals = sorted((float(np.dot(embedding, item.vector)) for item in person.templates), reverse=True)
-        return float(np.mean(vals[: min(3, len(vals))]))
+        def similarity_band(templates, sample_count=3):
+            vals = sorted((float(np.dot(embedding, item.vector)) for item in templates), reverse=True)
+            return float(np.mean(vals[:sample_count]))
+        if not person.geometry_verified:
+            return similarity_band(person.templates)
+        # Opposite viewpoints are validated independently by geometry. An
+        # incompatible side view should not dilute strong evidence in a
+        # supported view, nor should an isolated template decide a handoff.
+        views: dict[str, list[Template]] = defaultdict(list)
+        for sample in person.templates:
+            views[sample.camera_id].append(sample)
+        supported = [similarity_band(v, 2) for v in views.values() if len(v) >= 2]
+        return max([similarity_band(person.templates), *supported])
 
     def _choose(self, embedding: np.ndarray, cam: str, tid: int, now: float) -> Association:
         candidates = []
@@ -105,6 +117,35 @@ class GlobalAssociator:
         if best >= threshold - self.cfg.uncertainty_band:
             return Association(None, "uncertain", max(0.0, best))
         return Association(None, "new", max(0.0, best), is_new=True)
+
+    def link_overlap(self, first, second, now: float, embeddings) -> None:
+        """Only extend a known ID; never join two already-confirmed identities."""
+        ga, gb = self.track_to_gid.get(first), self.track_to_gid.get(second)
+        if (ga is None and gb is None) or (ga is not None and gb is not None and ga != gb):
+            return
+        for key, known in ((first, second), (second, first)):
+            direction = self.transitions.get((known[0], key[0]))
+            if direction is None or not direction.overlap:
+                return
+        gid = ga if ga is not None else gb
+        person = self.identities[gid]
+        for key in (first, second):
+            camera, tid = key
+            if key not in self.track_to_gid:
+                if not self._eligible(person, camera, tid, now):
+                    return
+                self.track_to_gid[key] = gid
+                self.pending.pop(key, None)
+                person.last_seen[camera] = now
+                person.current_tracks[camera] = (tid, now)
+                person.geometry_verified = True
+            # One clean reference from the spatially corroborated view can
+            # bridge a large angle change without relaxing the global threshold.
+            if key in embeddings and not any(t.camera_id == camera for t in person.templates):
+                try:
+                    self._add_template(person, camera, unit(embeddings[key]), now, force=True)
+                except ValueError:
+                    pass
 
     def observe(self, cam: str, tid: int, embedding: Optional[np.ndarray], now: float) -> Association:
         """Register a tracked person's clean appearance; no identity on low-evidence tracks."""
@@ -158,10 +199,16 @@ class GlobalAssociator:
 
     def _add_template(self, person: Identity, cam: str, vector: np.ndarray, now: float, force: bool = False) -> None:
         # Update only if consistent with existing gallery; prevent appearance drift.
-        if person.templates and not force and self._score(vector, person) < self.cfg.template_update_min_similarity:
-            return
-        # Keep diversity, not 8 near-identical crops.
         same_cam = [t for t in person.templates if t.camera_id == cam]
+        if person.templates and not force:
+            if person.geometry_verified and same_cam:
+                scores = sorted((float(np.dot(vector, t.vector)) for t in same_cam), reverse=True)
+                score = float(np.mean(scores[:3]))
+            else:
+                score = self._score(vector, person)
+            if score < self.cfg.template_update_min_similarity:
+                return
+        # Keep diversity, not 8 near-identical crops.
         if same_cam and max(float(np.dot(vector, t.vector)) for t in same_cam) > 0.985:
             return
         person.templates.append(Template(vector.copy(), cam, now))
@@ -170,7 +217,14 @@ class GlobalAssociator:
             counts: dict[str, int] = defaultdict(int)
             for item in person.templates:
                 counts[item.camera_id] += 1
-            candidate = next((i for i, t in enumerate(person.templates) if counts[t.camera_id] > 1), 0)
+            # Keep two corroborating samples per verified view when the budget
+            # allows it. Evicting the second sample also disables view scoring.
+            keep = 2 if person.geometry_verified else 1
+            candidate = next((i for i, t in enumerate(person.templates)
+                              if counts[t.camera_id] > keep), None)
+            if candidate is None:
+                candidate = next((i for i, t in enumerate(person.templates)
+                                  if counts[t.camera_id] > 1), 0)
             person.templates.pop(candidate)
 
     def forget_stale_tracks(self, now: float) -> None:

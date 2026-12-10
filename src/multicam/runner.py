@@ -59,10 +59,11 @@ def preview_grid(images: dict[str, np.ndarray], camera_order: list[str], tile_wi
 
 
 class Runner:
-    def __init__(self, cfg: Settings, models=None, tracker_factory=None):
+    def __init__(self, cfg: Settings, models=None, tracker_factory=None, overlap=None):
         cfg.validate()
         self.cfg = cfg
         self.models = models  # injection for deterministic tests
+        self.overlap = overlap
         self.tracker_factory = tracker_factory or (lambda fps: CameraTracker(int(fps)))
         self.associator = GlobalAssociator(cfg)
         self.bus = LatestFrameBus()
@@ -114,6 +115,11 @@ class Runner:
         embeddings_by_track = dict(zip(crop_refs, models.embeddings(crops))) if crops else {}
         if crops and len(embeddings_by_track) != len(crops):
             raise RuntimeError("ReID extractor returned wrong number of vectors")
+
+        if self.overlap is not None:
+            self.associator.forget_stale_tracks(max(p.timestamp for p in packets))
+            pair, linker = self.overlap
+            linker.update(observed, pair, embeddings_by_track, self.associator)
 
         for p, local in observed:
             labels = {}
