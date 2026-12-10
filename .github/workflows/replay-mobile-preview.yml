@@ -1,0 +1,32 @@
+name: Mobile replay preview
+on:
+  workflow_dispatch:
+  push:
+    branches: [codex/three-camera-reid]
+    paths:
+      - '.github/workflows/replay-mobile-preview.yml'
+      - 'verified-replays/capture-1-pf/three-camera.mp4'
+permissions:
+  contents: write
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Render the verified replay excerpt
+        run: |
+          set -euo pipefail
+          cd verified-replays/capture-1-pf
+          sha256sum -c SHA256SUMS
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+          ffmpeg -nostdin -y -v error -xerror -ss 77 -i three-camera.mp4 -t 9 \
+            -vf 'fps=5,scale=576:-2:flags=lanczos' -loop 0 mobile-preview.gif
+          ffmpeg -nostdin -y -v error -xerror -ss 81.2 -i three-camera.mp4 \
+            -frames:v 1 -vf 'scale=960:-2:flags=lanczos' -q:v 5 mobile-preview.jpg
+      - name: Save the previews beside the original
+        run: |
+          git add verified-replays/capture-1-pf/mobile-preview.gif verified-replays/capture-1-pf/mobile-preview.jpg
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name=github-actions -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Save Capture 1 mobile replay preview"
+          git push origin HEAD:refs/heads/codex/three-camera-reid
