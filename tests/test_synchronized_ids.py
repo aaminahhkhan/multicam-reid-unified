@@ -58,3 +58,38 @@ def test_concurrent_local_id_collision_never_outputs_duplicate_global_id():
     both = matcher.assign([*old, new[0]], "osnet")
     assert len({row["local_id"] for row in both if row["camera"] == "1"}) == 2
     assert all(row["global_id"] is None for row in both)
+
+
+def test_distant_floor_requires_three_consecutive_observations():
+    calibration = {camera: np.diag([.01, .01, 1.]) for camera in ("1", "2")}
+    matcher = SynchronizedIDs([("1", "2")], homographies=calibration)
+    small = {**observation("1", 1, None, 50, "too_small"), "distant_floor": True}
+    other = observation("2", 2, None, 52)
+    for _ in range(2):
+        assert all(row["global_id"] is None for row in matcher.assign([small, other], "osnet"))
+    matcher.assign([other], "osnet")
+    for _ in range(2):
+        assert all(row["global_id"] is None for row in matcher.assign([small, other], "osnet"))
+    rows = matcher.assign([small, other], "osnet")
+    assert rows[0]["global_id"] == rows[1]["global_id"] is not None
+    assert rows[0]["reason"] == "matched_distant_floor"
+
+
+def test_distant_floor_competes_with_regular_floor():
+    calibration = {camera: np.diag([.01, .01, 1.]) for camera in ("1", "2")}
+    matcher = SynchronizedIDs([("1", "2")], homographies=calibration)
+    small = {**observation("2", 2, None, 51, "too_small"), "distant_floor": True}
+    tracks = [observation("1", 1, None, 50), small, observation("2", 3, None, 56)]
+    for _ in range(4):
+        rows = matcher.assign(tracks, "osnet")
+        assert all(row["global_id"] is None for row in rows)
+    assert {edge["reason"] for edge in rows[0]["candidates"]} == {"ambiguous"}
+
+
+def test_two_small_observations_do_not_create_an_id_from_floor_position():
+    calibration = {camera: np.diag([.01, .01, 1.]) for camera in ("1", "2")}
+    matcher = SynchronizedIDs([("1", "2")], homographies=calibration)
+    small = [{**observation(camera, 1, None, 50, "too_small"), "distant_floor": True}
+             for camera in calibration]
+    for _ in range(4):
+        assert all(row["global_id"] is None for row in matcher.assign(small, "osnet"))

@@ -92,6 +92,22 @@ def reason_for_crop(image, box, peer_boxes, settings):
     return "usable"
 
 
+def distant_floor_eligible(row, size, detections):
+    if row["crop"] != "too_small":
+        return False
+    x, y, right, bottom = row["bbox"]
+    width, height = size
+    if not (right - x >= 8 and bottom - y >= 28 and x >= 2
+            and right < width - 2 and bottom < height - 3):
+        return False
+    foot = (x + right) / 2
+    for box in detections:
+        left, top, other_right, other_bottom = box
+        if box != row["bbox"] and left <= foot <= other_right and top < bottom <= other_bottom + 4:
+            return False
+    return True
+
+
 def collect(paths, cameras, settings, args):
     import torch
     from deep_sort_realtime.deepsort_tracker import DeepSort
@@ -309,6 +325,8 @@ def main():
     parser.add_argument("--videos", type=Path, default=Path("four_camera_test/videos"))
     parser.add_argument("--layout", type=Path, help="Optional JSON camera files and overlap pairs")
     parser.add_argument("--calibration", type=Path, help="Optional JSON map of camera to pixel-to-floor 3x3 matrices")
+    parser.add_argument("--distant-floor", action="store_true",
+                        help="Benchmark stricter floor-only matches for small boxes")
     parser.add_argument("--stop-frame", type=int)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--detector", default="yolo11n.pt")
@@ -345,6 +363,8 @@ def main():
                     or abs(np.linalg.det(matrix)) < 1e-10):
                 parser.error(f"Invalid homography for camera {camera}")
             homographies[camera] = matrix
+    if args.distant_floor and not homographies:
+        parser.error("--distant-floor requires --calibration")
     args.output.mkdir(parents=True, exist_ok=True)
     settings = Settings(sources=(), detector_weights=args.detector, detector_imgsz=480,
                         batch_size=4, reid_checkpoint=str(args.osnet),
@@ -370,6 +390,21 @@ def main():
         temporary = cache.with_suffix(".tmp")
         temporary.write_text(json.dumps({"fingerprint": fingerprint, "records": records, "timing": timing}))
         temporary.replace(cache)
+    floor_preparation_seconds = 0.
+    if args.distant_floor:
+        sizes = {}
+        for camera, path in zip(cameras, paths, strict=True):
+            video = cv2.VideoCapture(str(path))
+            sizes[camera] = (video.get(cv2.CAP_PROP_FRAME_WIDTH), video.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            video.release()
+        tick = time.perf_counter()
+        for sample in records:
+            for row in sample["tracks"]:
+                camera = row["camera"]
+                if camera in homographies and distant_floor_eligible(
+                        row, sizes[camera], sample["detections"][camera]):
+                    row["distant_floor"] = True
+        floor_preparation_seconds = time.perf_counter() - tick
     labels = []
     if args.labels:
         with args.labels.open(newline="") as file:
@@ -401,6 +436,8 @@ def main():
                 frame["tracks"][::-1] if reverse else frame["tracks"], model, partial=partial)}
                 for frame in records]
         elapsed = time.perf_counter() - tick
+        if name.startswith("calibrated"):
+            elapsed += floor_preparation_seconds
         scores, labels_audit = evaluate(assignments, labels)
         pipeline = timing["pipeline_seconds"] + (timing["light_seconds"] if model == "light" else 0)
         report[name] = {**scores, "cpu_camera_fps": len(records)*len(cameras)/(pipeline + elapsed),

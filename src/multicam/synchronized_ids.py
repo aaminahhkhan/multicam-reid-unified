@@ -5,6 +5,9 @@ from itertools import combinations
 import numpy as np
 
 
+MATCH_PRIORITY = {"appearance": 0, "distant_floor": 1, "floor": 2}
+
+
 class SynchronizedIDs:
     """Compare all camera observations before committing any new ID for a frame."""
 
@@ -17,12 +20,13 @@ class SynchronizedIDs:
         self.homographies = homographies or {}
         self.floor_radius = floor_radius
         self.samples = defaultdict(lambda: deque(maxlen=window))
-        self.evidence = set()
+        self.evidence = {}
         self.bindings = {}
         self.next_id = 1
 
     def _floor_point(self, key, track):
-        if key[0] not in self.homographies or track["crop"] not in ("usable", "top_clipped"):
+        usable_feet = track["crop"] in ("usable", "top_clipped") or track.get("distant_floor")
+        if key[0] not in self.homographies or not usable_feet:
             return None
         x, _, right, bottom = track["bbox"]
         position = self.homographies[key[0]] @ np.array([(x + right) / 2, bottom, 1.])
@@ -32,9 +36,13 @@ class SynchronizedIDs:
 
     def _score(self, a, b, current):
         first, second = (self._floor_point(key, current[key]) for key in (a, b))
-        if first is not None and second is not None:
+        distant_count = sum(bool(current[key].get("distant_floor")) for key in (a, b))
+        if first is not None and second is not None and distant_count < 2:
             distance = float(np.linalg.norm(first - second))
-            return 1 - distance / (4 * self.floor_radius), 0.75, "floor"
+            score = 1 - distance / (4 * self.floor_radius)
+            if distant_count:
+                return score, 1 - .25 / (4 * self.floor_radius), "distant_floor"
+            return score, 0.75, "floor"
         if not self.samples[a] or not self.samples[b]:
             return None
         aa, bb = self.samples[a], self.samples[b]
@@ -72,22 +80,27 @@ class SynchronizedIDs:
                 continue
             scored[a, b] = item
             score, _, method = item
-            alternatives[a, b[0], method].append((score, b))
-            alternatives[b, a[0], method].append((score, a))
-        new_evidence, accepted = set(), []
+            family = "appearance" if method == "appearance" else "floor"
+            alternatives[a, b[0], family].append((score, b))
+            alternatives[b, a[0], family].append((score, a))
+        new_evidence, accepted = {}, []
         for (a, b), (score, threshold, method) in scored.items():
+            family = "appearance" if method == "appearance" else "floor"
             margin = min((score - other for key, peer in ((a, b), (b, a))
-                          for other, other_key in alternatives[key, peer[0], method]
+                          for other, other_key in alternatives[key, peer[0], family]
                           if other_key != peer), default=1.)
             if score < threshold:
                 reason = "below_threshold"
             elif margin < self.margin:
                 reason = "ambiguous"
             else:
-                new_evidence.add((a, b, method))
-                reason = "needs_second_observation"
-                if (a, b, method) in self.evidence:
-                    accepted.append((method == "floor", score, a, b))
+                pair = (a, b, method)
+                streak = self.evidence.get(pair, 0) + 1
+                required = 3 if method == "distant_floor" else 2
+                new_evidence[pair] = min(streak, required)
+                reason = "needs_more_floor_observations" if required == 3 else "needs_second_observation"
+                if streak >= required:
+                    accepted.append((MATCH_PRIORITY[method], score, a, b, method))
                     reason = "corroborated"
             for key, peer in ((a, b), (b, a)):
                 results[key]["candidates"].append({"peer": peer, "score": round(score, 4),
@@ -98,8 +111,8 @@ class SynchronizedIDs:
         # A local tracker can reuse an ID after an occlusion. Require independent
         # floor support from two already-associated views to invalidate that binding.
         floor_support = defaultdict(lambda: defaultdict(set))
-        for floor, _, a, b in accepted:
-            if not floor:
+        for _, _, a, b, method in accepted:
+            if method != "floor":
                 continue
             for key, peer in ((a, b), (b, a)):
                 if peer in self.bindings:
@@ -123,9 +136,9 @@ class SynchronizedIDs:
         blocked = {gid for gid, members in active.items()
                    if any(n > 1 for n in Counter(key[0] for key in members).values())}
         groups = {key: active[self.bindings[key]] if key in self.bindings else {key} for key in keys}
-        for floor, _, a, b in sorted(accepted, reverse=True):
+        for _, _, a, b, method in sorted(accepted, reverse=True):
             # Stale appearance history is never used after a geometric contradiction.
-            if not floor and (a in contradicted or b in contradicted):
+            if method != "floor" and (a in contradicted or b in contradicted):
                 continue
             first, second = groups[a], groups[b]
             if first is second:
@@ -146,8 +159,9 @@ class SynchronizedIDs:
             for key in combined:
                 groups[key] = combined
                 if key not in self.bindings:
-                    results[key].update(global_id=gid, reason="matched_floor" if floor else
-                                        "matched_tracklet" if self.window > 1 else "matched_frame")
+                    reason = f"matched_{method}" if method != "appearance" else (
+                        "matched_tracklet" if self.window > 1 else "matched_frame")
+                    results[key].update(global_id=gid, reason=reason)
                     self.bindings[key] = gid
         for row in results.values():
             if row["global_id"] in blocked:
