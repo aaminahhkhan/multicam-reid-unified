@@ -97,3 +97,18 @@ Reversing camera order changed the room baseline's pending counts from 14 to 13 
 Terrace 1 is a transfer test rather than a training slice from the room. At frame 450, the original coat participant’s local IDs were reused for the brown-shirt participant in two views, and the calibrated method still reported the brown-shirt participant as the coat participant's ID in those views. The calibrated result has one false merge and one false split over the excerpt. At frame 549, both participants are distinct and consistent across all four views. The result does not establish frame-by-frame accuracy, person-disjoint generalization, or live-camera performance.
 
 MobileNetV2 was roughly three times faster on the embedding microbenchmark, but adding it for global matching while OSNet still supplies DeepSORT reduced total pipeline throughput without improving the calibrated checkpoint results. YOLO11n had zero detector misses on these labeled points. The observed discrepancies are local tracking, ambiguous boxes, and global association, so a detector upgrade was excluded from this comparison.
+
+## Independent follow-up on Passageway 1
+
+Ran the unchanged tracker and association settings over all four EPFL Passageway 1 recordings. They share 2,500 frames at 25 FPS. The runner analyzed 834 synchronized sets from source frames 0 through 2,499. The 53 checkpoint points were projected from the publisher's identity annotations and visually reviewed against the corresponding source views. The camera homographies were converted to the stored pixel grid with a 2× coordinate transform, verified by projecting corresponding footpoints across cameras. [EPFL videos, calibration and ground truth](https://www.epfl.ch/labs/cvlab/data/data-pom-index-php/)
+
+| Mode | Detector misses | Local track misses | Ambiguous | Local switches | Global switches | False splits | False merges | Pending | CPU camera FPS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sequential baseline | 0 | 0 | 2 | 4 | 0 | 6 | 2 | 32/51 | 5.20 |
+| Synchronized single crops | 0 | 0 | 2 | 4 | 0 | 0 | 0 | 45/51 | 5.20 |
+| Appearance tracklets with partial crops | 0 | 0 | 2 | 4 | 0 | 0 | 0 | 38/51 | 5.19 |
+| Calibrated OSNet | 0 | 0 | 2 | 4 | 0 | 1 | 0 | 32/51 | 5.19 |
+
+The calibrated approach reduced incorrect assignments without increasing the pending count. It assigned 19 of 51 unambiguous tracked checkpoints. The appearance-only modes avoided observed false merges and splits while leaving more matches pending. Camera-order reversal produced the same calibrated assignments.
+
+Save the four publisher AVIs in a private folder as `camera_1.avi` through `camera_4.avi`. Use the room command with `--videos <folder>`, `--layout four_camera_test/passageway-layout.json`, `--calibration four_camera_test/passageway-floor-homographies.json`, and `--labels four_camera_test/passageway-checkpoints.csv`. Use a fresh private output folder and omit `--light-weights` and `--export` to reproduce this comparison.
