@@ -22,6 +22,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+room-replay = ["deep-sort-realtime==1.3.2"]
 test = ["pytest>=8,<10"]
 four-camera = ["deep-sort-realtime==1.3.2"]
 
