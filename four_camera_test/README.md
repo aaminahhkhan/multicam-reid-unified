@@ -22,7 +22,11 @@ Add `--calibration` with a floor homography file to use the synchronized, floor-
 .\four_camera_test\run_cpu.cmd --calibration four_camera_test\room-floor-homographies.json
 ```
 
-Use a calibration file only with the recordings it was measured for. Without `--calibration`, the replay keeps the appearance-only matcher. `diagnostics.json` records which matcher was used.
+Use a calibration file only with the recordings it was measured for. Without `--calibration`, the replay uses the joint matcher for new scenes (see [NEW_SCENES.md](NEW_SCENES.md)); add `--matcher appearance` for the older appearance-only matcher. `diagnostics.json` records which matcher was used.
+
+## Other videos
+
+Add `--videos <folder>` to replay two to eight recordings named `camera_1.mp4`, `camera_2.mp4`, ... from any folder.
 
 ## Optional ground truth
 

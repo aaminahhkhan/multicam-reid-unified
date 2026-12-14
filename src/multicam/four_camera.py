@@ -1,4 +1,4 @@
-"""Replay four pre-synchronized constant-frame-rate recordings on the CPU."""
+"""Replay pre-synchronized constant-frame-rate recordings (two to eight views) on the CPU."""
 from __future__ import annotations
 
 import argparse
@@ -19,9 +19,12 @@ from .four_camera_metrics import GroundTruth
 from .inference import LocalObservation, SharedModels, reason_for_crop
 from .runner import Runner
 from .sources import Packet
+from .joint_ids import JointIDs
 from .synchronized_ids import SynchronizedIDs
 
 CAMERAS = tuple(f"camera_{i}" for i in range(1, 5))
+ALL_CAMERAS = tuple(f"camera_{i}" for i in range(1, 9))
+VIDEO_SUFFIXES = (".mp4", ".avi", ".mov", ".mkv")
 LABEL_FONT = cv2.FONT_HERSHEY_SIMPLEX
 LABEL_SCALE = 0.4
 LABEL_HEIGHT = 18
@@ -135,7 +138,7 @@ def load_homographies(path: Path) -> dict[str, np.ndarray]:
     for key, values in json.loads(path.read_text(encoding="utf-8")).items():
         camera = key if key.startswith("camera_") else f"camera_{key}"
         matrix = np.asarray(values, dtype=float)
-        if (camera not in CAMERAS or matrix.shape != (3, 3) or not np.isfinite(matrix).all()
+        if (camera not in ALL_CAMERAS or matrix.shape != (3, 3) or not np.isfinite(matrix).all()
                 or abs(np.linalg.det(matrix)) < 1e-10):
             raise ValueError(f"Invalid floor homography for {key} in {path}")
         matrices[camera] = matrix
@@ -144,21 +147,21 @@ def load_homographies(path: Path) -> dict[str, np.ndarray]:
     return matrices
 
 
-class CalibratedReplay(DeepSortReplay):
-    """Assign global IDs with the synchronized, floor-calibrated matcher.
+class SynchronizedReplay(DeepSortReplay):
+    """Assign global IDs by comparing all current camera views together.
 
-    Each camera keeps its own DeepSORT tracker. All current views are compared
-    together, and projected foot positions take priority over appearance.
+    Each camera keeps its own DeepSORT tracker. The matcher decides which local
+    tracks in different views are the same person.
     """
 
-    def __init__(self, cfg, homographies, **kwargs):
+    def __init__(self, cfg, matcher, **kwargs):
         super().__init__(cfg, **kwargs)
-        self.matcher = SynchronizedIDs(permutations(CAMERAS, 2), window=12,
-                                       homographies=homographies)
+        self.matcher = matcher
 
     @property
     def global_ids_created(self):
-        return self.matcher.next_id - 1
+        """IDs in use at the end; IDs later joined to another one are not counted."""
+        return self.matcher.next_id - 1 - len(getattr(self.matcher, "redirect", ()))
 
     def process_batch(self, packets):
         if not packets:
@@ -215,23 +218,61 @@ class CalibratedReplay(DeepSortReplay):
         return results
 
 
+class CalibratedReplay(SynchronizedReplay):
+    """Floor-calibrated matching: projected foot positions take priority over appearance."""
+
+    def __init__(self, cfg, homographies, **kwargs):
+        cameras = [source.id for source in cfg.sources]
+        super().__init__(cfg, SynchronizedIDs(permutations(cameras, 2), window=12,
+                                              homographies=homographies), **kwargs)
+
+
+class JointReplay(SynchronizedReplay):
+    """Joint appearance matching for new scenes without floor calibration."""
+
+    def __init__(self, cfg, **kwargs):
+        cameras = [source.id for source in cfg.sources]
+        super().__init__(cfg, JointIDs(permutations(cameras, 2), window=12), **kwargs)
+
+
+def find_videos(folder: Path) -> list[Path]:
+    """camera_1 ... camera_8 in one folder, numbered from 1 without gaps."""
+    files = []
+    for camera in ALL_CAMERAS:
+        found = [folder / f"{camera}{suffix}" for suffix in VIDEO_SUFFIXES
+                 if (folder / f"{camera}{suffix}").is_file()]
+        if not found:
+            break
+        files.append(found[0])
+    return files
+
+
 def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: float = 0,
-           calibration: Path | None = None) -> Path:
+           calibration: Path | None = None, videos: Path | None = None,
+           matcher: str = "joint") -> Path:
     folder = root / "four_camera_test"
-    files = [folder / "videos" / f"{cam}.mp4" for cam in CAMERAS]
-    missing = [str(path) for path in files if not path.is_file()]
-    if missing:
-        raise ValueError("Copy the four recordings into these paths. Missing:\n" + "\n".join(missing))
+    if videos is None:
+        files = [folder / "videos" / f"{cam}.mp4" for cam in CAMERAS]
+        missing = [str(path) for path in files if not path.is_file()]
+        if missing:
+            raise ValueError("Copy the four recordings into these paths. Missing:\n" + "\n".join(missing))
+    else:
+        files = find_videos(videos)
+        if len(files) < 2:
+            raise ValueError(f"Put two to eight recordings named camera_1.mp4, camera_2.mp4, ... in {videos}")
+    cameras = tuple(ALL_CAMERAS[:len(files)])
+    if calibration is not None:
+        matcher = "calibrated"
 
     from deep_sort_realtime.deepsort_tracker import DeepSort
     import torch
 
     torch.set_num_threads(min(4, torch.get_num_threads()))
     title = "Four-camera CPU replay (Q to stop)"
-    truth = GroundTruth(folder / "reports" / "ground_truth.csv", CAMERAS)
+    truth = GroundTruth(folder / "reports" / "ground_truth.csv", cameras)
     with ExitStack() as cleanup:
         captures, rates = {}, {}
-        for camera, path in zip(CAMERAS, files):
+        for camera, path in zip(cameras, files):
             capture = cv2.VideoCapture(str(path))
             cleanup.callback(capture.release)
             fps = capture.get(cv2.CAP_PROP_FPS)
@@ -239,8 +280,8 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
                 raise ValueError(f"Cannot read {path} or determine its frame rate")
             captures[camera], rates[camera] = capture, fps
         config = Settings(
-            sources=tuple(Source(cam, "file", str(path), rates[cam]) for cam, path in zip(CAMERAS, files)),
-            transitions=tuple(Transition(a, b, overlap=True) for a, b in permutations(CAMERAS, 2)),
+            sources=tuple(Source(cam, "file", str(path), rates[cam]) for cam, path in zip(cameras, files)),
+            transitions=tuple(Transition(a, b, overlap=True) for a, b in permutations(cameras, 2)),
             detector_weights=str(root / "models" / "yolo11n.pt"),
             reid_checkpoint=str(root / "models" / "osnet_person_reid.pth"),
             preview_tile_width=352,
@@ -248,11 +289,14 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
         if not Path(config.detector_weights).is_file():
             raise FileNotFoundError(config.detector_weights)
         tracker_factory = lambda fps: DeepSort(embedder=None, max_age=max(1, round(fps)))
-        if calibration is None:
-            runner = DeepSortReplay(config, models=SharedModels(config), tracker_factory=tracker_factory)
-        else:
+        models = SharedModels(config)
+        if matcher == "calibrated":
             runner = CalibratedReplay(config, load_homographies(calibration),
-                                      models=SharedModels(config), tracker_factory=tracker_factory)
+                                      models=models, tracker_factory=tracker_factory)
+        elif matcher == "joint":
+            runner = JointReplay(config, models=models, tracker_factory=tracker_factory)
+        else:
+            runner = DeepSortReplay(config, models=models, tracker_factory=tracker_factory)
         if preview:
             # Win32 HighGUI fills the viewport. Supply the padding ourselves.
             cv2.namedWindow(title, cv2.WINDOW_NORMAL | cv2.WINDOW_FREERATIO)
@@ -264,13 +308,13 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
         output.parent.mkdir(parents=True)
         report.parent.mkdir(parents=True)
         rate = max(rates.values())
-        indices = {cam: int(start_seconds * rates[cam] + 1e-7) - 1 for cam in CAMERAS}
+        indices = {cam: int(start_seconds * rates[cam] + 1e-7) - 1 for cam in cameras}
         if start_seconds:
             for cam, capture in captures.items():
                 if not capture.set(cv2.CAP_PROP_POS_FRAMES, indices[cam] + 1):
                     raise ValueError(f"Could not seek to {start_seconds:g}s in {cam}")
         counts = {cam: Counter(frames=0, detections=0, empty_detection_frames=0, tracked_boxes=0)
-                  for cam in CAMERAS}
+                  for cam in cameras}
         tick, max_skew, late = 0, 0.0, 0
         started = time.monotonic()
         writer = cv2.VideoWriter()
@@ -284,7 +328,7 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
                     reason = "time limit reached"
                     break
                 packets = []
-                next_indices = {cam: int(timestamp * rates[cam] + 1e-7) for cam in CAMERAS}
+                next_indices = {cam: int(timestamp * rates[cam] + 1e-7) for cam in cameras}
                 for cam, capture in captures.items():
                     if next_indices[cam] == indices[cam]:
                         continue
@@ -294,14 +338,14 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
                     packets.append(Packet(cam, frame, timestamp, next_indices[cam], rates[cam]))
                 else:
                     indices = next_indices
-                    source_times = [indices[cam] / rates[cam] for cam in CAMERAS]
+                    source_times = [indices[cam] / rates[cam] for cam in cameras]
                     max_skew = max(max_skew, max(source_times) - min(source_times))
                     for packet, detections, tracks, labels in runner.process_batch(packets):
                         counter = counts[packet.camera_id]
                         counter.update(frames=1, detections=len(detections),
                                        empty_detection_frames=int(not detections), tracked_boxes=len(tracks))
                         truth.observe(packet, detections, tracks, labels)
-                    panel = np.hstack([runner.frames_for_preview[cam] for cam in CAMERAS])
+                    panel = np.hstack([runner.frames_for_preview[cam] for cam in cameras])
                     if tick == 0:
                         height, width = panel.shape[:2]
                         if not writer.open(str(output), cv2.VideoWriter_fourcc(*"mp4v"), rate, (width, height)):
@@ -324,7 +368,7 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
         except KeyboardInterrupt:
             reason = "interrupted"
         if not tick:
-            raise ValueError("Could not decode a synchronized frame from all four recordings")
+            raise ValueError("Could not decode a synchronized frame from all recordings")
         report.write_text(json.dumps({
             "stop_reason": reason,
             "source_fps": rates,
@@ -335,7 +379,8 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
             "max_sample_skew_seconds": max_skew,
             "preview_deadline_misses": late if preview else None,
             "elapsed_processing_seconds": time.monotonic() - started,
-            "matcher": "calibrated" if calibration else "appearance",
+            "matcher": matcher,
+            "videos": [str(path) for path in files],
             "calibration": str(calibration) if calibration else None,
             "global_ids_created": getattr(runner, "global_ids_created", len(runner.associator.identities)),
             "cameras": counts,
@@ -352,6 +397,12 @@ def main():
     parser.add_argument("--start-seconds", type=float, default=0, help="Seek all four clips to this time")
     parser.add_argument("--calibration", type=Path,
                         help="Floor homography JSON; uses the calibrated synchronized matcher")
+    parser.add_argument("--videos", type=Path,
+                        help="Folder with camera_1.mp4 ... camera_N.mp4 (2 to 8 views); "
+                             "default: four_camera_test/videos")
+    parser.add_argument("--matcher", choices=("joint", "appearance"), default="joint",
+                        help="Matcher without calibration: joint (default, for new scenes) "
+                             "or appearance (the older one-by-one matcher)")
     args = parser.parse_args()
     if args.max_seconds is not None and (not math.isfinite(args.max_seconds) or args.max_seconds <= 0):
         parser.error("--max-seconds must be positive")
@@ -359,7 +410,7 @@ def main():
         parser.error("--start-seconds must be nonnegative")
     try:
         replay(Path(__file__).resolve().parents[2], not args.no_preview, args.max_seconds,
-               args.start_seconds, args.calibration)
+               args.start_seconds, args.calibration, args.videos, args.matcher)
     except (ValueError, ImportError, OSError, RuntimeError, cv2.error) as exc:
         parser.exit(1, f"{exc}\n")
 

@@ -16,11 +16,24 @@ import numpy as np
 from multicam.config import Settings, Transition
 from multicam.identities import GlobalAssociator
 from multicam.inference import LocalObservation, SharedModels, reason_for_crop
+from multicam.joint_ids import JointIDs
 from multicam.synchronized_ids import SynchronizedIDs
 
 CAMERAS = ("1", "2", "3", "4")
-FPS = 25
+FPS = 25  # replaced by the shared source frame rate in main()
 SIZE = (640, 360)
+
+
+def shared_fps(paths):
+    """All views must share one frame rate (phones drift by a few thousandths)."""
+    rates = []
+    for path in paths:
+        cap = cv2.VideoCapture(str(path))
+        rates.append(cap.get(cv2.CAP_PROP_FPS))
+        cap.release()
+    if not all(0 < rate <= 120 for rate in rates) or max(rates) - min(rates) > .05:
+        raise ValueError(f"Views need one shared, readable frame rate: {rates}")
+    return round(sum(rates) / len(rates), 3)
 
 
 def frames(paths, stack, start, stop=None):
@@ -28,8 +41,8 @@ def frames(paths, stack, start, stop=None):
     counts = []
     for source, cap in zip(paths, captures, strict=True):
         stack.callback(cap.release)
-        if not cap.isOpened() or abs(cap.get(cv2.CAP_PROP_FPS) - FPS) > .01:
-            raise ValueError(f"Expected a readable 25 FPS source: {source}")
+        if not cap.isOpened() or abs(cap.get(cv2.CAP_PROP_FPS) - FPS) > .05:
+            raise ValueError(f"Expected a readable {FPS:g} FPS source: {source}")
         counts.append(int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
         if start and not cap.set(cv2.CAP_PROP_POS_FRAMES, start):
             raise ValueError(f"Cannot seek {source} to frame {start}")
@@ -329,6 +342,8 @@ def main():
     if not 2 <= len(cameras) <= 4:
         parser.error("Layout needs between two and four views")
     paths = [args.videos / file_by_camera[c] for c in cameras]
+    global FPS
+    FPS = shared_fps(paths)
     overlap = layout.get("overlap", list(combinations(cameras, 2)))
     for pair in overlap:
         if len(pair) != 2 or pair[0] == pair[1] or not set(pair) <= set(cameras):
@@ -392,7 +407,9 @@ def main():
              ("synchronized", False, 1, "osnet", False),
              ("tracklets", False, 12, "osnet", False),
              ("tracklets_partial", False, 12, "osnet", True),
-             ("tracklets_partial_reversed", True, 12, "osnet", True)]
+             ("tracklets_partial_reversed", True, 12, "osnet", True),
+             ("joint", False, 12, "osnet", True),
+             ("joint_reversed", True, 12, "osnet", True)]
     if args.light_weights:
         modes.append(("tracklets_mobilenet", False, 12, "light", True))
     if homographies:
@@ -408,7 +425,8 @@ def main():
         if not window:
             assignments = replay_baseline(records, settings, reverse)
         else:
-            matcher = SynchronizedIDs(
+            kind = JointIDs if name.startswith("joint") else SynchronizedIDs
+            matcher = kind(
                 overlap, window=window, homographies=homographies if name.startswith("calibrated") else None)
             assignments = [{**frame, "tracks": matcher.assign(
                 frame["tracks"][::-1] if reverse else frame["tracks"], model, partial=partial)}

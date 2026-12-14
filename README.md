@@ -88,6 +88,20 @@ python tools/association_demo.py
 
 The `--check` command validates config without opening any cameras or loading AI models. Edit the mixed example URLs **before** launching it. Press **q** in the OpenCV grid to quit. Use `--no-preview` on a headless server. Set `save_videos: true` in the YAML to save annotated output under `outputs/`; `outputs/events.db` contains the per-camera observation history.
 
+### Replay recorded videos from a new place (no calibration)
+
+```powershell
+.\four_camera_test\run_cpu.cmd --videos D:\path\to\folder
+```
+
+The folder holds `camera_1.mp4`, `camera_2.mp4`, ... (two to eight views that start
+at the same moment). Without `--calibration` the replay uses the **joint** matcher
+(`src/multicam/joint_ids.py`), built for new scenes: one-to-one matching per camera
+pair, evidence summed over time, an ID for everyone, and safe merging. Results on
+four labelled clips are in [four_camera_test/NEW_SCENES.md](four_camera_test/NEW_SCENES.md).
+`--matcher appearance` brings back the older one-by-one matcher. The live
+`multicam-reid` command above still uses the older matcher.
+
 ### Processing configuration
 
 - `detector_weights`: YOLO checkpoint, default `yolo11n.pt`.
@@ -122,3 +136,8 @@ The offline suite includes 14 tests: input configuration, bounded queues, global
 ## Repo relationship
 
 This is a **separate clean implementation**. The original `aaminahhkhan/Person-tracking-fyp` was read for audit only and remains untouched.
+
+Credit: the joint matcher's ideas of solving each camera's new people together,
+giving every confirmed person an ID, merging only IDs never seen together, and
+correcting swapped labels come from the team's live tracker in
+`Person-tracking-fyp` (`live_tracker.py`). They were re-implemented here, not copied.
