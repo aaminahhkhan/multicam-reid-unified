@@ -15,7 +15,7 @@ import numpy as np
 
 from multicam.config import Settings, Transition
 from multicam.identities import GlobalAssociator
-from multicam.inference import LocalObservation, SharedModels, usable_crop
+from multicam.inference import LocalObservation, SharedModels, reason_for_crop
 from multicam.synchronized_ids import SynchronizedIDs
 
 CAMERAS = ("1", "2", "3", "4")
@@ -68,28 +68,6 @@ class TracedAssociator(GlobalAssociator):
                       "ambiguous_or_borderline" if decision.status == "uncertain" else
                       "crop_unusable" if embedding is None else "insufficient_crops")
             row.update(global_id=decision.global_id, reason=reason, candidates=self.scores)
-
-
-def reason_for_crop(image, box, peer_boxes, settings):
-    height, width = image.shape[:2]
-    x, y, right, bottom = box.bbox
-    if right - x < settings.reid_min_crop_width or bottom - y < settings.reid_min_crop_height:
-        return "too_small"
-    if x < 1 or right >= width - 1 or bottom >= height - 1:
-        return "clipped"
-    if y < 1:
-        # The full-body gallery stays clean. Side/bottom truncation and overlapping
-        # partial boxes are excluded from the separate top-clipped observations.
-        bounded = LocalObservation(box.local_id, (x, 1., right, bottom), box.confidence)
-        if bottom >= 72 and usable_crop(image, bounded, peer_boxes,
-                                        settings.reid_min_crop_height,
-                                        settings.reid_min_crop_width) is not None:
-            return "top_clipped"
-        return "clipped"
-    if usable_crop(image, box, peer_boxes, settings.reid_min_crop_height,
-                   settings.reid_min_crop_width) is None:
-        return "occluded"
-    return "usable"
 
 
 def distant_floor_eligible(row, size, detections):

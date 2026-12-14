@@ -16,9 +16,10 @@ import numpy as np
 
 from .config import Settings, Source, Transition
 from .four_camera_metrics import GroundTruth
-from .inference import LocalObservation, SharedModels
+from .inference import LocalObservation, SharedModels, reason_for_crop
 from .runner import Runner
 from .sources import Packet
+from .synchronized_ids import SynchronizedIDs
 
 CAMERAS = tuple(f"camera_{i}" for i in range(1, 5))
 LABEL_FONT = cv2.FONT_HERSHEY_SIMPLEX
@@ -128,7 +129,94 @@ class DeepSortReplay(Runner):
         ]
 
 
-def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: float = 0) -> Path:
+def load_homographies(path: Path) -> dict[str, np.ndarray]:
+    """Read pixel-to-floor matrices keyed by camera number ("1") or name ("camera_1")."""
+    matrices = {}
+    for key, values in json.loads(path.read_text(encoding="utf-8")).items():
+        camera = key if key.startswith("camera_") else f"camera_{key}"
+        matrix = np.asarray(values, dtype=float)
+        if (camera not in CAMERAS or matrix.shape != (3, 3) or not np.isfinite(matrix).all()
+                or abs(np.linalg.det(matrix)) < 1e-10):
+            raise ValueError(f"Invalid floor homography for {key} in {path}")
+        matrices[camera] = matrix
+    if not matrices:
+        raise ValueError(f"No floor homographies found in {path}")
+    return matrices
+
+
+class CalibratedReplay(DeepSortReplay):
+    """Assign global IDs with the synchronized, floor-calibrated matcher.
+
+    Each camera keeps its own DeepSORT tracker. All current views are compared
+    together, and projected foot positions take priority over appearance.
+    """
+
+    def __init__(self, cfg, homographies, **kwargs):
+        super().__init__(cfg, **kwargs)
+        self.matcher = SynchronizedIDs(permutations(CAMERAS, 2), window=12,
+                                       homographies=homographies)
+
+    @property
+    def global_ids_created(self):
+        return self.matcher.next_id - 1
+
+    def process_batch(self, packets):
+        if not packets:
+            return []
+        detection_batches = self.models.detect([p.frame for p in packets])
+        if len(detection_batches) != len(packets):
+            raise RuntimeError("Detector returned wrong batch size")
+        crops = []
+        for packet, found in zip(packets, detection_batches):
+            height, width = packet.frame.shape[:2]
+            for detection in found:
+                x, y, right, bottom = map(int, detection.bbox)
+                crop = packet.frame[max(0, y):min(bottom, height), max(0, x):min(right, width)]
+                crops.append(crop if crop.size else np.zeros((16, 16, 3), dtype=np.uint8))
+        vectors = self.models.embeddings(crops) if crops else []
+        if len(vectors) != len(crops):
+            raise RuntimeError("ReID extractor returned wrong number of vectors")
+
+        observed, rows, offset = [], [], 0
+        for packet, found in zip(packets, detection_batches):
+            camera, size = packet.camera_id, len(found)
+            peers = [LocalObservation(i, d.bbox, d.confidence) for i, d in enumerate(found)]
+            raw = [([x, y, right - x, bottom - y], d.confidence, "person")
+                   for d in found for x, y, right, bottom in [d.bbox]]
+            tracked = self.trackers[camera].update_tracks(
+                raw, embeds=vectors[offset:offset + size], others=list(range(size)))
+            self.frame_counts[camera] += 1
+            local = []
+            for track in tracked:
+                index = track.get_det_supplementary()
+                if not track.is_confirmed() or track.time_since_update or index is None:
+                    continue
+                box = peers[index]
+                local.append(LocalObservation(int(track.track_id), box.bbox, box.confidence))
+                reason = reason_for_crop(packet.frame, box, peers, self.cfg)
+                vector = np.asarray(vectors[offset + index])
+                rows.append({"camera": camera, "local_id": int(track.track_id),
+                             "bbox": list(box.bbox), "crop": reason,
+                             "osnet": vector if reason == "usable" else None,
+                             "partial_osnet": vector if reason == "top_clipped" else None})
+            observed.append((packet, found, local))
+            offset += size
+
+        assigned = {(row["camera"], row["local_id"]): row["global_id"]
+                    for row in self.matcher.assign(rows, "osnet", partial=True)}
+        results = []
+        for packet, found, local in observed:
+            labels = {}
+            for o in local:
+                gid = assigned.get((packet.camera_id, o.local_id))
+                labels[o.local_id] = "pending" if gid is None else f"G{gid:04d}"
+            self.frames_for_preview[packet.camera_id] = self._annotate(packet, local, labels)
+            results.append((packet, found, local, labels))
+        return results
+
+
+def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: float = 0,
+           calibration: Path | None = None) -> Path:
     folder = root / "four_camera_test"
     files = [folder / "videos" / f"{cam}.mp4" for cam in CAMERAS]
     missing = [str(path) for path in files if not path.is_file()]
@@ -159,10 +247,12 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
         )
         if not Path(config.detector_weights).is_file():
             raise FileNotFoundError(config.detector_weights)
-        runner = DeepSortReplay(
-            config, models=SharedModels(config),
-            tracker_factory=lambda fps: DeepSort(embedder=None, max_age=max(1, round(fps))),
-        )
+        tracker_factory = lambda fps: DeepSort(embedder=None, max_age=max(1, round(fps)))
+        if calibration is None:
+            runner = DeepSortReplay(config, models=SharedModels(config), tracker_factory=tracker_factory)
+        else:
+            runner = CalibratedReplay(config, load_homographies(calibration),
+                                      models=SharedModels(config), tracker_factory=tracker_factory)
         if preview:
             # Win32 HighGUI fills the viewport. Supply the padding ourselves.
             cv2.namedWindow(title, cv2.WINDOW_NORMAL | cv2.WINDOW_FREERATIO)
@@ -245,7 +335,9 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
             "max_sample_skew_seconds": max_skew,
             "preview_deadline_misses": late if preview else None,
             "elapsed_processing_seconds": time.monotonic() - started,
-            "global_ids_created": len(runner.associator.identities),
+            "matcher": "calibrated" if calibration else "appearance",
+            "calibration": str(calibration) if calibration else None,
+            "global_ids_created": getattr(runner, "global_ids_created", len(runner.associator.identities)),
             "cameras": counts,
             "ground_truth": truth.summary(),
         }, indent=2) + "\n", encoding="utf-8")
@@ -258,13 +350,16 @@ def main():
     parser.add_argument("--no-preview", action="store_true")
     parser.add_argument("--max-seconds", type=float, help="Process only the first N seconds")
     parser.add_argument("--start-seconds", type=float, default=0, help="Seek all four clips to this time")
+    parser.add_argument("--calibration", type=Path,
+                        help="Floor homography JSON; uses the calibrated synchronized matcher")
     args = parser.parse_args()
     if args.max_seconds is not None and (not math.isfinite(args.max_seconds) or args.max_seconds <= 0):
         parser.error("--max-seconds must be positive")
     if not math.isfinite(args.start_seconds) or args.start_seconds < 0:
         parser.error("--start-seconds must be nonnegative")
     try:
-        replay(Path(__file__).resolve().parents[2], not args.no_preview, args.max_seconds, args.start_seconds)
+        replay(Path(__file__).resolve().parents[2], not args.no_preview, args.max_seconds,
+               args.start_seconds, args.calibration)
     except (ValueError, ImportError, OSError, RuntimeError, cv2.error) as exc:
         parser.exit(1, f"{exc}\n")
 

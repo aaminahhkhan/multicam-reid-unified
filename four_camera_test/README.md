@@ -14,6 +14,16 @@ Each run writes `combined.mp4` under `four_camera_test/outputs/<run>` and `diagn
 
 Use `--max-seconds 5` for a short test or `--no-preview` to render without opening a window.
 
+## Calibrated matching (recommended for the room clips)
+
+Add `--calibration` with a floor homography file to use the synchronized, floor-calibrated matcher from the four-camera benchmark (`src/multicam/synchronized_ids.py`). It compares all four views together and links people by where their feet stand on the floor, using appearance only when no floor position is available. For the checked-in room clips:
+
+```powershell
+.\four_camera_test\run_cpu.cmd --calibration four_camera_test\room-floor-homographies.json
+```
+
+Use a calibration file only with the recordings it was measured for. Without `--calibration`, the replay keeps the appearance-only matcher. `diagnostics.json` records which matcher was used.
+
 ## Optional ground truth
 
 Put a CSV named `ground_truth.csv` under `four_camera_test/reports`. Its header is `camera_id,frame,person_id,x1,y1,x2,y2`. Use camera names such as `camera_1`, the zero-based source frame number shown on the overlay, and boxes in original source pixels. Use the same person label in every camera, with one row for each labeled person per frame.
