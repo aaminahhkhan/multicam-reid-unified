@@ -27,7 +27,7 @@ ALL_CAMERAS = tuple(f"camera_{i}" for i in range(1, 9))
 VIDEO_SUFFIXES = (".mp4", ".avi", ".mov", ".mkv")
 LABEL_FONT = cv2.FONT_HERSHEY_SIMPLEX
 LABEL_SCALE = 0.4
-LABEL_HEIGHT = 18
+ID_SCALE = 0.32
 HEADER_HEIGHT = 20
 
 
@@ -58,33 +58,21 @@ def draw_text(tile: np.ndarray, text: str, x: int, y: int) -> None:
 
 
 def place_id_labels(tile, captions):
+    """Small ID tags on a black background at the top-left corner of each box."""
     occupied = []
-    captions = sorted(captions, key=lambda entry: entry[2])
-    for text, center, box_top, color in captions:
-        (text_width, _), _ = cv2.getTextSize(text, LABEL_FONT, LABEL_SCALE, 1)
-        width = text_width + 8
-        left = max(2, min(center - width // 2, tile.shape[1] - width - 2))
-        preferred = max(HEADER_HEIGHT, box_top - LABEL_HEIGHT - 2)
-        # Keep the label centered over its box where possible, then try nearby rows.
-        row_offsets = (0, -LABEL_HEIGHT, LABEL_HEIGHT, -2 * LABEL_HEIGHT, 2 * LABEL_HEIGHT)
-        candidates = [max(HEADER_HEIGHT, min(preferred + offset, tile.shape[0] - LABEL_HEIGHT))
-                      for offset in row_offsets]
-        top = next(
-            (y for y in candidates if all(
-                left + width + 2 <= x or right + 2 <= left
-                or y + LABEL_HEIGHT <= other_y or bottom <= y
-                for x, other_y, right, bottom in occupied
-            )),
-            candidates[0],
-        )
-        occupied.append((left, top, left + width, top + LABEL_HEIGHT))
-        # The short tick points toward the box when labels are staggered.
-        if top != preferred:
-            tip = top + LABEL_HEIGHT if top < box_top else top
-            cv2.line(tile, (center, tip), (center, box_top), color, 1, cv2.LINE_AA)
-    for (text, _, _, _), (left, top, right, bottom) in zip(captions, occupied):
-        cv2.rectangle(tile, (left, top), (right - 1, bottom - 1), (20, 20, 20), cv2.FILLED)
-        draw_text(tile, text, left + 4, top + 12)
+    for text, left, top, color in sorted(captions, key=lambda entry: (entry[2], entry[1])):
+        (text_width, text_height), baseline = cv2.getTextSize(text, LABEL_FONT, ID_SCALE, 1)
+        width, height = text_width + 4, text_height + baseline + 3
+        x = max(0, min(left, tile.shape[1] - width))
+        y = max(HEADER_HEIGHT, min(top, tile.shape[0] - height))
+        # Two boxes with nearly the same corner: put the next tag just below.
+        while any(x < r and ox < x + width and y < b and oy < y + height
+                  for ox, oy, r, b in occupied) and y + 2 * height <= tile.shape[0]:
+            y += height
+        occupied.append((x, y, x + width, y + height))
+        cv2.rectangle(tile, (x, y), (x + width - 1, y + height - 1), (0, 0, 0), cv2.FILLED)
+        cv2.putText(tile, text, (x + 2, y + text_height + 1), LABEL_FONT, ID_SCALE,
+                    color, 1, cv2.LINE_AA)
 
 
 class DeepSortReplay(Runner):
@@ -92,7 +80,7 @@ class DeepSortReplay(Runner):
         width = self.cfg.preview_tile_width
         height = width * 3 // 4
         frame = packet.frame
-        footage_top = HEADER_HEIGHT + LABEL_HEIGHT
+        footage_top = HEADER_HEIGHT
         tile = np.zeros((height + footage_top, width, 3), dtype=frame.dtype)
         tile[footage_top:] = fit_preview(frame, width, height)
         tile[:HEADER_HEIGHT] = (26, 26, 26)
@@ -108,7 +96,7 @@ class DeepSortReplay(Runner):
             color = (60, 220, 90) if identity.startswith("G") else (0, 180, 255)
             cv2.rectangle(tile, (x1, y1), (x2, y2), color, 1, cv2.LINE_AA)
             caption = f"G{int(identity[1:])}" if identity.startswith("G") else f"L{observation.local_id}"
-            captions.append((caption, (x1 + x2) // 2, y1, color))
+            captions.append((caption, x1, y1, color))
         place_id_labels(tile, captions)
         camera_number = packet.camera_id.removeprefix("camera_")
         draw_text(tile, f"Cam {camera_number}  /  Frame {packet.sequence}", 6, 14)
