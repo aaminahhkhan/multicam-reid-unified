@@ -5,6 +5,8 @@ __pycache__/
 *.db
 *.db-*
 outputs/
+/four_camera_test/videos/
+/four_camera_test/reports/
 models/*
 !models/.gitkeep
 *.pt

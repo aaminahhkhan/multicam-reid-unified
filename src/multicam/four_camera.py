@@ -1,0 +1,273 @@
+"""Replay four pre-synchronized constant-frame-rate recordings on the CPU."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter
+from contextlib import ExitStack
+from datetime import datetime
+from itertools import permutations
+import json
+import math
+from pathlib import Path
+import time
+
+import cv2
+import numpy as np
+
+from .config import Settings, Source, Transition
+from .four_camera_metrics import GroundTruth
+from .inference import LocalObservation, SharedModels
+from .runner import Runner
+from .sources import Packet
+
+CAMERAS = tuple(f"camera_{i}" for i in range(1, 5))
+LABEL_FONT = cv2.FONT_HERSHEY_SIMPLEX
+LABEL_SCALE = 0.4
+LABEL_HEIGHT = 18
+HEADER_HEIGHT = 20
+
+
+def fitted_bounds(panel: np.ndarray, width: int, height: int) -> tuple[int, int, int, int]:
+    panel_height, panel_width = panel.shape[:2]
+    scale = min(width / panel_width, height / panel_height)
+    fitted_width = min(width, max(1, round(panel_width * scale)))
+    fitted_height = min(height, max(1, round(panel_height * scale)))
+    return (width - fitted_width) // 2, (height - fitted_height) // 2, fitted_width, fitted_height
+
+
+def fit_preview(panel: np.ndarray, width: int, height: int) -> np.ndarray:
+    """Fit the panel into the window without altering its aspect ratio."""
+    if width < 1 or height < 1:
+        return panel
+    x, y, fitted_width, fitted_height = fitted_bounds(panel, width, height)
+    viewport = np.zeros((height, width, 3), dtype=panel.dtype)
+    viewport[y:y + fitted_height, x:x + fitted_width] = cv2.resize(
+        panel, (fitted_width, fitted_height),
+        interpolation=cv2.INTER_AREA if fitted_width < panel.shape[1] else cv2.INTER_LINEAR,
+    )
+    return viewport
+
+
+def draw_text(tile: np.ndarray, text: str, x: int, y: int) -> None:
+    cv2.putText(tile, text, (x, y), LABEL_FONT, LABEL_SCALE,
+                (255, 255, 255), 1, cv2.LINE_AA)
+
+
+def place_id_labels(tile, captions):
+    occupied = []
+    captions = sorted(captions, key=lambda entry: entry[2])
+    for text, center, box_top, color in captions:
+        (text_width, _), _ = cv2.getTextSize(text, LABEL_FONT, LABEL_SCALE, 1)
+        width = text_width + 8
+        left = max(2, min(center - width // 2, tile.shape[1] - width - 2))
+        preferred = max(HEADER_HEIGHT, box_top - LABEL_HEIGHT - 2)
+        # Keep the label centered over its box where possible, then try nearby rows.
+        row_offsets = (0, -LABEL_HEIGHT, LABEL_HEIGHT, -2 * LABEL_HEIGHT, 2 * LABEL_HEIGHT)
+        candidates = [max(HEADER_HEIGHT, min(preferred + offset, tile.shape[0] - LABEL_HEIGHT))
+                      for offset in row_offsets]
+        top = next(
+            (y for y in candidates if all(
+                left + width + 2 <= x or right + 2 <= left
+                or y + LABEL_HEIGHT <= other_y or bottom <= y
+                for x, other_y, right, bottom in occupied
+            )),
+            candidates[0],
+        )
+        occupied.append((left, top, left + width, top + LABEL_HEIGHT))
+        # The short tick points toward the box when labels are staggered.
+        if top != preferred:
+            tip = top + LABEL_HEIGHT if top < box_top else top
+            cv2.line(tile, (center, tip), (center, box_top), color, 1, cv2.LINE_AA)
+    for (text, _, _, _), (left, top, right, bottom) in zip(captions, occupied):
+        cv2.rectangle(tile, (left, top), (right - 1, bottom - 1), (20, 20, 20), cv2.FILLED)
+        draw_text(tile, text, left + 4, top + 12)
+
+
+class DeepSortReplay(Runner):
+    def _annotate(self, packet, observations, labels):
+        width = self.cfg.preview_tile_width
+        height = width * 3 // 4
+        frame = packet.frame
+        footage_top = HEADER_HEIGHT + LABEL_HEIGHT
+        tile = np.zeros((height + footage_top, width, 3), dtype=frame.dtype)
+        tile[footage_top:] = fit_preview(frame, width, height)
+        tile[:HEADER_HEIGHT] = (26, 26, 26)
+        x, y, fitted_width, fitted_height = fitted_bounds(frame, width, height)
+        y += footage_top
+        sx, sy = fitted_width / frame.shape[1], fitted_height / frame.shape[0]
+        captions = []
+        for observation in observations:
+            left, top, right, bottom = observation.bbox
+            x1, y1 = x + round(left * sx), y + round(top * sy)
+            x2, y2 = x + round(right * sx), y + round(bottom * sy)
+            identity = labels.get(observation.local_id, "")
+            color = (60, 220, 90) if identity.startswith("G") else (0, 180, 255)
+            cv2.rectangle(tile, (x1, y1), (x2, y2), color, 1, cv2.LINE_AA)
+            caption = f"G{int(identity[1:])}" if identity.startswith("G") else f"L{observation.local_id}"
+            captions.append((caption, (x1 + x2) // 2, y1, color))
+        place_id_labels(tile, captions)
+        camera_number = packet.camera_id.removeprefix("camera_")
+        draw_text(tile, f"Cam {camera_number}  /  Frame {packet.sequence}", 6, 14)
+        return tile
+
+    def _update_tracker(self, packet, detections):
+        height, width = packet.frame.shape[:2]
+        raw, crops = [], []
+        for detection in detections:
+            x1, y1, x2, y2 = detection.bbox
+            left, right = (max(0, min(width, int(x))) for x in (x1, x2))
+            top, bottom = (max(0, min(height, int(y))) for y in (y1, y2))
+            if right > left and bottom > top:
+                raw.append(([left, top, right - left, bottom - top], detection.confidence, "person"))
+                crops.append(packet.frame[top:bottom, left:right])
+        tracker = self.trackers[packet.camera_id]
+        tracks = tracker.update_tracks(raw, embeds=self.models.embeddings(crops))
+        return [
+            LocalObservation(int(track.track_id), tuple(track.to_ltrb(orig=True)), track.det_conf)
+            for track in tracks if track.is_confirmed() and track.time_since_update == 0
+        ]
+
+
+def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: float = 0) -> Path:
+    folder = root / "four_camera_test"
+    files = [folder / "videos" / f"{cam}.mp4" for cam in CAMERAS]
+    missing = [str(path) for path in files if not path.is_file()]
+    if missing:
+        raise ValueError("Copy the four recordings into these paths. Missing:\n" + "\n".join(missing))
+
+    from deep_sort_realtime.deepsort_tracker import DeepSort
+    import torch
+
+    torch.set_num_threads(min(4, torch.get_num_threads()))
+    title = "Four-camera CPU replay (Q to stop)"
+    truth = GroundTruth(folder / "reports" / "ground_truth.csv", CAMERAS)
+    with ExitStack() as cleanup:
+        captures, rates = {}, {}
+        for camera, path in zip(CAMERAS, files):
+            capture = cv2.VideoCapture(str(path))
+            cleanup.callback(capture.release)
+            fps = capture.get(cv2.CAP_PROP_FPS)
+            if not capture.isOpened() or not math.isfinite(fps) or not 0 < fps <= 120:
+                raise ValueError(f"Cannot read {path} or determine its frame rate")
+            captures[camera], rates[camera] = capture, fps
+        config = Settings(
+            sources=tuple(Source(cam, "file", str(path), rates[cam]) for cam, path in zip(CAMERAS, files)),
+            transitions=tuple(Transition(a, b, overlap=True) for a, b in permutations(CAMERAS, 2)),
+            detector_weights=str(root / "models" / "yolo11n.pt"),
+            reid_checkpoint=str(root / "models" / "osnet_person_reid.pth"),
+            preview_tile_width=352,
+        )
+        if not Path(config.detector_weights).is_file():
+            raise FileNotFoundError(config.detector_weights)
+        runner = DeepSortReplay(
+            config, models=SharedModels(config),
+            tracker_factory=lambda fps: DeepSort(embedder=None, max_age=max(1, round(fps))),
+        )
+        if preview:
+            # Win32 HighGUI fills the viewport. Supply the padding ourselves.
+            cv2.namedWindow(title, cv2.WINDOW_NORMAL | cv2.WINDOW_FREERATIO)
+            cleanup.callback(cv2.destroyAllWindows)
+
+        tag = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        output = folder / "outputs" / tag / "combined.mp4"
+        report = folder / "reports" / tag / "diagnostics.json"
+        output.parent.mkdir(parents=True)
+        report.parent.mkdir(parents=True)
+        rate = max(rates.values())
+        indices = {cam: int(start_seconds * rates[cam] + 1e-7) - 1 for cam in CAMERAS}
+        if start_seconds:
+            for cam, capture in captures.items():
+                if not capture.set(cv2.CAP_PROP_POS_FRAMES, indices[cam] + 1):
+                    raise ValueError(f"Could not seek to {start_seconds:g}s in {cam}")
+        counts = {cam: Counter(frames=0, detections=0, empty_detection_frames=0, tracked_boxes=0)
+                  for cam in CAMERAS}
+        tick, max_skew, late = 0, 0.0, 0
+        started = time.monotonic()
+        writer = cv2.VideoWriter()
+        cleanup.callback(writer.release)
+        reason = "shortest recording ended"
+        try:
+            while True:
+                elapsed = tick / rate
+                timestamp = start_seconds + elapsed
+                if max_seconds is not None and elapsed >= max_seconds:
+                    reason = "time limit reached"
+                    break
+                packets = []
+                next_indices = {cam: int(timestamp * rates[cam] + 1e-7) for cam in CAMERAS}
+                for cam, capture in captures.items():
+                    if next_indices[cam] == indices[cam]:
+                        continue
+                    ok, frame = capture.read()
+                    if not ok:
+                        break
+                    packets.append(Packet(cam, frame, timestamp, next_indices[cam], rates[cam]))
+                else:
+                    indices = next_indices
+                    source_times = [indices[cam] / rates[cam] for cam in CAMERAS]
+                    max_skew = max(max_skew, max(source_times) - min(source_times))
+                    for packet, detections, tracks, labels in runner.process_batch(packets):
+                        counter = counts[packet.camera_id]
+                        counter.update(frames=1, detections=len(detections),
+                                       empty_detection_frames=int(not detections), tracked_boxes=len(tracks))
+                        truth.observe(packet, detections, tracks, labels)
+                    panel = np.hstack([runner.frames_for_preview[cam] for cam in CAMERAS])
+                    if tick == 0:
+                        height, width = panel.shape[:2]
+                        if not writer.open(str(output), cv2.VideoWriter_fourcc(*"mp4v"), rate, (width, height)):
+                            raise RuntimeError(f"Cannot create {output}")
+                        if preview:
+                            cv2.resizeWindow(title, width, height)
+                    writer.write(panel)
+                    tick += 1
+                    if preview:
+                        _, _, width, height = cv2.getWindowImageRect(title)
+                        cv2.imshow(title, fit_preview(panel, width, height))
+                        remaining = started + tick / rate - time.monotonic()
+                        late += remaining < 0
+                        delay = max(1, math.ceil(remaining * 1000))
+                        if cv2.waitKey(delay) & 0xFF == ord("q") or cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
+                            reason = "preview closed"
+                            break
+                    continue
+                break
+        except KeyboardInterrupt:
+            reason = "interrupted"
+        if not tick:
+            raise ValueError("Could not decode a synchronized frame from all four recordings")
+        report.write_text(json.dumps({
+            "stop_reason": reason,
+            "source_fps": rates,
+            "source_start_seconds": start_seconds,
+            "output_fps": rate,
+            "output_frames": tick,
+            "output_duration_seconds": tick / rate,
+            "max_sample_skew_seconds": max_skew,
+            "preview_deadline_misses": late if preview else None,
+            "elapsed_processing_seconds": time.monotonic() - started,
+            "global_ids_created": len(runner.associator.identities),
+            "cameras": counts,
+            "ground_truth": truth.summary(),
+        }, indent=2) + "\n", encoding="utf-8")
+    print(f"Video: {output}\nReport: {report}")
+    return output
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-preview", action="store_true")
+    parser.add_argument("--max-seconds", type=float, help="Process only the first N seconds")
+    parser.add_argument("--start-seconds", type=float, default=0, help="Seek all four clips to this time")
+    args = parser.parse_args()
+    if args.max_seconds is not None and (not math.isfinite(args.max_seconds) or args.max_seconds <= 0):
+        parser.error("--max-seconds must be positive")
+    if not math.isfinite(args.start_seconds) or args.start_seconds < 0:
+        parser.error("--start-seconds must be nonnegative")
+    try:
+        replay(Path(__file__).resolve().parents[2], not args.no_preview, args.max_seconds, args.start_seconds)
+    except (ValueError, ImportError, OSError, RuntimeError, cv2.error) as exc:
+        parser.exit(1, f"{exc}\n")
+
+
+if __name__ == "__main__":
+    main()

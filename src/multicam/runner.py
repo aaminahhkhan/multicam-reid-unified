@@ -59,6 +59,8 @@ def preview_grid(images: dict[str, np.ndarray], camera_order: list[str], tile_wi
 
 
 class Runner:
+    _annotate = staticmethod(annotate)
+
     def __init__(self, cfg: Settings, models=None, tracker_factory=None, overlap=None):
         cfg.validate()
         self.cfg = cfg
@@ -85,10 +87,13 @@ class Runner:
             raise RuntimeError(f"Unable to open video writer for {path}")
         return writer
 
-    def process_batch(self, packets: list[Packet]) -> None:
+    def _update_tracker(self, packet, detections):
+        return self.trackers[packet.camera_id].update(detections)
+
+    def process_batch(self, packets: list[Packet]):
         """Public for test injection: no capture/network/files required."""
         if not packets:
-            return
+            return []
         models = self.models
         if models is None:
             raise RuntimeError("Models must be initialized before processing")
@@ -100,7 +105,7 @@ class Runner:
         crops = []
         crop_refs = []
         for p, detections in zip(packets, detection_batches):
-            local = self.trackers[p.camera_id].update(detections)
+            local = self._update_tracker(p, detections)
             self.frame_counts[p.camera_id] += 1
             observed.append((p, local))
             if self.frame_counts[p.camera_id] % self.cfg.reid_every_n_frames:
@@ -122,7 +127,8 @@ class Runner:
             pair, linker = self.overlap
             peers = linker.update(observed, pair, embeddings_by_track, self.associator)
 
-        for p, local in observed:
+        results = []
+        for (p, local), detections in zip(observed, detection_batches):
             labels = {}
             self.associator.forget_stale_tracks(p.timestamp)
             for o in local:
@@ -139,7 +145,8 @@ class Runner:
                 if self.history is not None:
                     self.history.record(p.timestamp, p.camera_id, o.local_id, decision.global_id,
                                         decision.status, decision.confidence, o.bbox)
-            image = annotate(p, local, labels)
+            image = self._annotate(p, local, labels)
+            results.append((p, detections, local, labels))
             self.frames_for_preview[p.camera_id] = image
             if self.cfg.save_videos:
                 writer = self.writers.get(p.camera_id)
@@ -147,6 +154,7 @@ class Runner:
                     writer = self._open_writer(p, image)
                     self.writers[p.camera_id] = writer
                 writer.write(image)
+        return results
 
     def run(self) -> None:
         if self.models is None:
