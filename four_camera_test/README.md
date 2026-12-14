@@ -1,0 +1,21 @@
+# Four-camera CPU replay
+
+Copy your synchronized recordings into `four_camera_test/videos` as `camera_1.mp4`, `camera_2.mp4`, `camera_3.mp4`, and `camera_4.mp4`. All four clips should start at the same recorded instant and use constant frame rates. You can swap in another set by replacing those four files.
+
+From the repository root in PowerShell:
+
+```powershell
+.\four_camera_test\run_cpu.cmd
+```
+
+Press **Q** in the preview to finish early. The replay stops when the shortest recording ends. The four panels run left to right from camera 1 to camera 4. Each box shows one ID. `G` is a shared identity assigned from OSNet appearance. While that assignment is pending, `L` shows the camera-local DeepSORT ID. The test uses the confirmed four overlapping angles of one room.
+
+Each run writes `combined.mp4` under `four_camera_test/outputs/<run>` and `diagnostics.json` under `four_camera_test/reports/<run>`. All four feeds advance on a shared timeline. The export plays at the original recorded pace. The live preview aims for that pace and slows together if CPU inference falls behind. The report gives sampled frame skew based on the clip rates and counts preview deadline misses.
+
+Use `--max-seconds 5` for a short test or `--no-preview` to render without opening a window.
+
+## Optional ground truth
+
+Put a CSV named `ground_truth.csv` under `four_camera_test/reports`. Its header is `camera_id,frame,person_id,x1,y1,x2,y2`. Use camera names such as `camera_1`, the zero-based source frame number shown on the overlay, and boxes in original source pixels. Use the same person label in every camera, with one row for each labeled person per frame.
+
+Diagnostics count missed YOLO detections and missed confirmed tracks separately. The evaluator matches boxes one-to-one at 0.5 IoU, counts changes in the last matched local and global IDs per person and camera, and reports distinct labeled people assigned the same global ID. Counts cover the labeled frames processed in that run.
