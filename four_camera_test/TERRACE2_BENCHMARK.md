@@ -1,6 +1,6 @@
 # Held-out four-camera replay and detector comparison
 
-Baseline is `75190e3` on `codex/four-camera-room-benchmark`. The existing synchronized OSNet matcher is the baseline in this comparison. Every run uses one DeepSORT tracker per camera. The association test replays the exact same YOLO11n and DeepSORT observations. The detector test changes only the detector checkpoint and uses the existing matcher.
+Baseline is commit `75190e3`. The existing synchronized OSNet matcher is the baseline in this comparison. Every run uses one DeepSORT tracker per camera. The association test replays the exact same YOLO11n and DeepSORT observations. The detector test changes only the detector checkpoint and uses the existing matcher.
 
 Terrace 2 is a separate four-camera recording from Terrace 1, Passageway 1 and the room. It shares the Terrace 1 camera layout. The four clips have 4,480 frames apiece at 25 FPS. The evaluation covers source frames 0–624, with 38 points manually labeled from the raw images across seven checkpoints and two clearly identifiable people. People whose identity could not be confirmed from the raw images, including background bystanders, are outside the labeled sample. The entire recording was excluded from tuning. Generalization to a new site, disjoint identities, the rest of this recording, and live streams remains unverified. [EPFL footage and camera calibration](https://www.epfl.ch/labs/cvlab/data/data-pom-index-php/)
 

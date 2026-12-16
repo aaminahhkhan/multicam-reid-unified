@@ -8,7 +8,7 @@
 
 **Project owner:** Amina Khan ([`@aaminahhkhan`](https://github.com/aaminahhkhan)).
 
-This private repository, `aaminahhkhan/multicam-reid-unified`, is Amina's separate workspace for implementing and testing the unified tracker. [`Person-tracking-fyp`](https://github.com/aaminahhkhan/Person-tracking-fyp) is the original FYP repository where Amina and her teammate work together. Keep work in the two repositories separate. For this workstream, make changes only in `multicam-reid-unified`. Treat the original repository as read-only if Amina asks for a comparison; do not edit it or push to it.
+This repository holds the multi-camera tracking and re-identification part of the FYP. The team's shared FYP repository is [`Person-tracking-fyp`](https://github.com/aaminahhkhan/Person-tracking-fyp).
 
 ## What the demo must show
 
@@ -103,11 +103,13 @@ pairwise evaluation**, not frame-level IDF1 or HOTA. It is meaningful only if yo
 label the tracks correctly, include different people as negative examples, and
 test on footage not used for threshold tuning.
 
-**Test coverage:** 27 local offline tests, including real OpenCV recording replay,
+**Test coverage:** 62 local offline tests, including real OpenCV recording replay,
 a shared clock, simulated overlapping views, physically impossible encounters,
 uncertain features, valid handoffs, identity drift and metric calculations.
 The actual YOLO and ReID neural networks are still NOT exercised by this suite,
-and there are no measured real-person accuracy improvements yet.
+Real-video results from hand-labelled clips are in
+[four_camera_test/NEW_SCENES.md](four_camera_test/NEW_SCENES.md) and
+[four_camera_test/BENCHMARK.md](four_camera_test/BENCHMARK.md).
 
 ## Architecture
 
@@ -202,8 +204,9 @@ The `--check` command validates config without opening any cameras or loading AI
 The folder holds `camera_1.mp4`, `camera_2.mp4`, ... (two to eight views that start
 at the same moment). Without `--calibration` the replay uses the **joint** matcher
 (`src/multicam/joint_ids.py`), built for new scenes: one-to-one matching per camera
-pair, evidence summed over time, an ID for everyone, and safe merging. Results on
-four labelled clips are in [four_camera_test/NEW_SCENES.md](four_camera_test/NEW_SCENES.md).
+pair, evidence summed over time, an ID for everyone, safe merging, a "not there"
+option for hidden people, and regrouping of people who come back. Results on
+labelled clips are in [four_camera_test/NEW_SCENES.md](four_camera_test/NEW_SCENES.md).
 `--matcher appearance` brings back the older one-by-one matcher. The live
 `multicam-reid` command above still uses the older matcher.
 
@@ -224,7 +227,7 @@ four labelled clips are in [four_camera_test/NEW_SCENES.md](four_camera_test/NEW
 PYTHONPATH=src python -m pytest -q
 ```
 
-The offline suite includes 27 tests: configuration, bounded queues, global-ID handoffs, impossible and overlapping transitions, ambiguity, appearance consistency, synchronized source replay, labeled-track evaluation, eight-source dispatch, and eight-video OpenCV capture.
+The offline suite includes 62 tests: configuration, bounded queues, global-ID handoffs, impossible and overlapping transitions, ambiguity, appearance consistency, synchronized source replay, labeled-track evaluation, eight-source dispatch, and eight-video OpenCV capture.
 
 **The actual YOLO/OSNet models are substituted with deterministic fakes in these tests.** Passing tests does not demonstrate real ReID accuracy or realtime eight-camera GPU throughput.
 

@@ -18,7 +18,8 @@ jobs:
       - name: Install test-only dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest numpy opencv-python-headless PyYAML
+          python -m pip install pytest numpy opencv-python-headless PyYAML scipy
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - name: Run offline suite
         env:
           PYTHONPATH: src
