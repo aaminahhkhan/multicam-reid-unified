@@ -6,7 +6,12 @@
 
 ## FYP scope and repository boundaries
 
-**Project owner:** Amina Khan ([`@aaminahhkhan`](https://github.com/aaminahhkhan)).
+## Team
+
+Final-year project by:
+
+- **Amina Khan** ([`@aaminahhkhan`](https://github.com/aaminahhkhan)): cross-camera matching, person re-identification, testing and evaluation.
+- **Atiqua Abrar**: person detection and tracking in each camera, live camera input and the user interface.
 
 This repository holds the multi-camera tracking and re-identification part of the FYP. The team's shared FYP repository is [`Person-tracking-fyp`](https://github.com/aaminahhkhan/Person-tracking-fyp).
 
@@ -245,5 +250,5 @@ The offline suite includes 62 tests: configuration, bounded queues, global-ID ha
 
 The joint matcher's ideas of solving each camera's new people together, giving
 every confirmed person an ID, merging only IDs never seen together, and correcting
-swapped labels come from the team's live tracker (`live_tracker.py` in
+swapped labels come from Atiqua Abrar's live tracker (`live_tracker.py` in
 `Person-tracking-fyp`). They were re-implemented here.
