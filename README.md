@@ -4,8 +4,6 @@
 
 > **Research baseline, not perfect recognition.** A global ID is a tracking hypothesis, not a person's verified name. Similar clothing, occlusions, lighting and camera geometry can cause mistakes. Real deployments require consent, data safeguards and benchmarking with labeled multi-camera video.
 
-## FYP scope and repository boundaries
-
 ## Team
 
 Final-year project by:
