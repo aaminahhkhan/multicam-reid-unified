@@ -193,9 +193,7 @@ Which results used which model:
 The code stops with a clear error if the ReID file is missing, instead of claiming
 person identification works without it. ImageNet-only OSNet weights are not enough.
 
-Licences: YOLO11 is AGPL-3.0 ([Ultralytics licence](https://ultralytics.com/license)).
-The torchreid code is MIT. The OSNet weights were trained on the Market-1501 and MSMT17
-datasets, which are for research use; their exact terms have not been checked here.
+See [Licences](#licences) for the terms of these models and libraries.
 
 ## Configure your eight sources
 
@@ -282,3 +280,22 @@ The joint matcher's ideas of solving each camera's new people together, giving
 every confirmed person an ID, merging only IDs never seen together, and correcting
 swapped labels come from Atiqua Abrar's live tracker (`live_tracker.py` in
 `Person-tracking-fyp`). They were re-implemented here.
+
+## Licences
+
+This project uses other people's work. Each part keeps its own licence:
+
+| Part | Made by | Licence |
+| --- | --- | --- |
+| YOLO11 detector and the `ultralytics` package | [Ultralytics](https://github.com/ultralytics/ultralytics) | [AGPL-3.0](https://github.com/ultralytics/ultralytics/blob/main/LICENSE), or a paid [Ultralytics Enterprise licence](https://ultralytics.com/license) |
+| ByteTrack tracker from the `supervision` package | [Roboflow](https://github.com/roboflow/supervision) | [MIT](https://github.com/roboflow/supervision/blob/develop/LICENSE.md) |
+| `torchreid` library and the OSNet / OSNet-AIN model code | [Kaiyang Zhou, deep-person-reid](https://github.com/KaiyangZhou/deep-person-reid) | [MIT](https://github.com/KaiyangZhou/deep-person-reid/blob/master/LICENSE) |
+| OSNet-AIN weights (Market-1501 and MSMT17 versions) | [torchreid model zoo](https://kaiyangzhou.github.io/deep-person-reid/MODEL_ZOO) | Trained on the Market-1501 and MSMT17 datasets. Their terms have **not been checked yet**; such datasets are usually for non-commercial research only. |
+
+What this means in practice:
+
+- AGPL-3.0 means anyone who shares this project, or runs it as an online service,
+  must also share its full source code under AGPL-3.0, unless they buy an
+  Ultralytics Enterprise licence.
+- This repository does not have its own licence file yet.
+- Check the dataset terms before any use outside university research.
