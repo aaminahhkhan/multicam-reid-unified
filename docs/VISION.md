@@ -50,6 +50,56 @@ banned systems that infer emotions in education since 2 February 2025;
 [Bundesnetzagentur summary](https://bundesnetzagentur.de/EN/Areas/Digitalisation/AI/08_ProhibitedPractices/start.html).
 Local laws and university policy must also be checked.)
 
+## How the tracking features work (F1 to F4)
+
+**Focus mode (F1).** The operator clicks a person in any camera, or gives a photo
+crop ("find this person"). The system looks up that person's global ID and filters
+every camera to show only that ID; everyone else is blurred or greyed out, on screen
+and in every exported video.
+
+**Cross-camera trail (F2).** Each camera draws a trail line behind the selected
+person. When the person leaves one camera, the system uses the cross-camera links
+(and the camera layout with measured walk times) to find the **next camera** they
+appear in, jumps the view there, and shows a note such as "came from camera 2,
+8 s ago".
+
+**Timeline and search (F3).** Every sighting of the person is stored as (camera,
+time, box, small thumbnail). The timeline shows them in order; clicking one jumps
+the video there. Search works by time, by camera, or by a photo crop.
+
+**Confidence and human check (F4).** Every link carries a confidence ("likely same
+person" or "unsure"). The operator confirms or rejects it. Rejected links are saved
+and later turned into training pairs, so the ReID model learns from its mistakes.
+
+## How the map and building-wide tracking work (F7 and F8)
+
+**Camera-to-map projection.** Each camera gets a floor homography: at least 4
+floor points with measured positions (tape marks in metres, or points from the
+building plan), solved with OpenCV `findHomography` and checked with extra points
+(target error under 15 cm indoors). A person's foot point (bottom centre of the box)
+is projected through it onto the floor plan. Boxes cut off at the bottom are
+flagged, because their feet are not visible. The repo already does this for the
+EPFL clips (`four_camera_test/*-floor-homographies.json`).
+
+**Floor-plan map (F7).** The building map is loaded (our own department's plan, or
+WiseNET's IFC/BIM building model) and every camera is placed on it. The selected
+person is shown as a moving dot with a path line; past positions fade out. An
+optional heatmap shows busy or blocked areas, **anonymously** (counts, not names).
+The map, the camera views and the timeline stay in step.
+
+**Building-wide tracking (F8).** The building is turned into a **space and door
+graph** (rooms, hallways and the doors between them) from the building plan. A
+person can only move between spaces that are connected by a door, and only as fast
+as a person can walk. This rules out impossible jumps and helps link people across
+cameras that do not overlap, through rooms, doors and floors.
+
+**Map targets.**
+- Position on the map within **0.5 m** (median) on the EPFL and WILDTRACK
+  ground-plane labels.
+- On WiseNET, the "which space is the person in" sequence is correct for **at least
+  90%** of labelled tracks, with **0 wrong merges**.
+- The map view passes the same accessibility checks as the rest of the screen.
+
 ## Map datasets for the later features
 
 | Dataset | Why it fits | Notes |
@@ -90,3 +140,71 @@ The people using this screen may be staff with different abilities, under stress
 - **Human in the loop**: the system suggests; a person confirms. Confidence is always
   shown.
 - **Data minimisation**: store tracks and small crops, not full video, where possible.
+
+General rules for all recordings:
+
+- Written consent from everyone recorded: tell them what, why, how long, and how to
+  be removed.
+- Global IDs are numbers, never names (except opted-in students in F5).
+- Raw videos stay private; own recordings are deleted after the project unless
+  agreed.
+- No testing on the public.
+- Dataset licences are respected (for example CITIC is CC BY-NC-SA 4.0,
+  non-commercial).
+- The report states clearly: research prototype, can make mistakes, not for
+  decisions about real people.
+
+## How it will be built
+
+### Stage 1: Smart Hallway features (after tracking is accurate)
+
+- **Backend:** focus mode (select a person, query by photo, filter all cameras),
+  trail and next-camera data, timeline and search API, confidence values, store for
+  human-check feedback, audit log, roles, automatic deletion, opt-in enrolment rules,
+  alerts engine.
+- **Screen:** focus mode with blur, trail drawing and camera jump, timeline, mock
+  student registry and portal card, log-in screen, alerts screen, accessibility
+  (WCAG 2.2 AA), user study with SUS.
+- **Together:** ethics approval request with the supervisor, demo script, report
+  chapter "Product and HCI".
+
+**Stage 1 is done when:**
+- Focus mode finds **at least 95%** of the selected person's sightings on the
+  labelled test clips, with **0 sightings of a wrong person**.
+- The "next camera" is correct for **at least 95%** of labelled camera-to-camera moves.
+- **100 of 100** test searches are in the audit log with user, time and reason, and a
+  normal user cannot edit the log.
+- A test with a fake clock shows old data is deleted after the time limit.
+- Human-check answers are saved and can be turned into training pairs.
+- A test proves a person who is **not enrolled** can never be linked to student details.
+- Focus mode, trail, camera jump and timeline work on 3 clips (demo recorded).
+- In exported focus-mode video, **100%** of other labelled people are blurred.
+- The mock portal works only for enrolled volunteers, and a details card needs a
+  confirmed match.
+- A viewer account cannot open focus mode or student details.
+- An automated accessibility check (for example axe) shows **0 serious or critical
+  issues**, a keyboard-only walk-through passes, and trails pass a colour-blind check.
+- User study: **at least 5 users**, average **SUS at least 70**, task success **at
+  least 90%**.
+
+### Stage 2 (later): floor map and building-wide tracking
+
+- Download WiseNET (and MMPTRACK if the licence allows).
+- Camera-to-map projection; space and door graph from the building plan; scoring
+  on WiseNET.
+- Map view: dot, path, fading history, optional anonymous heatmap; load the floor
+  plan and place the cameras; accessibility checks.
+- If the department agrees, a small real test in our own hallway with volunteers.
+
+**Stage 2 is done when** the map targets above are met, the floor plan (our own
+department's or WiseNET's) is loaded with every camera placed correctly, and the
+map view shows the selected person's dot and path in step with the camera views
+and timeline.
+
+## Risks for the product
+
+| Risk | What we do |
+| --- | --- |
+| Features used for surveillance without consent | Opt-in only, roles, audit log, blur, automatic deletion, ethics approval first |
+| No approval for real department cameras | Demo on datasets (WiseNET, EPFL) and volunteer recordings with a mock portal |
+| Running out of time | The floor map (Stage 2) comes later and can be cut |
