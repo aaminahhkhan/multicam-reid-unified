@@ -3,6 +3,11 @@
 This is where the project is going after the core multi-camera tracking and
 re-identification is accurate. It follows our supervisor's idea.
 
+**The product goal:** pick one student and follow only that person across all
+department cameras, with a trail, a timeline, (opt-in) student details, and later a
+floor map. **Accuracy comes first**: product features start only after cross-camera
+tracking is accurate; the map comes later still.
+
 ## The problem it solves
 
 A university department has many hallway cameras, but today a person has to watch
@@ -200,6 +205,23 @@ General rules for all recordings:
 department's or WiseNET's) is loaded with every camera placed correctly, and the
 map view shows the selected person's dot and path in step with the camera views
 and timeline.
+
+### Week by week
+
+| Week | Backend (matching side) | Screen (user interface side) | Together |
+| --- | --- | --- | --- |
+| 16 | Focus-mode backend; trail and next-camera data | Focus-mode screen with blur; trail drawing | Ask the supervisor and university for ethics approval |
+| 17 | Timeline and search API; confidence and human-check feedback | Timeline screen; camera jump; mock student registry | Enrol volunteers (with consent) for the mock portal |
+| 18 | Audit log, roles, automatic deletion, opt-in rules, alerts engine | Log-in screen, alerts screen, accessibility fixes | Demo script |
+| 19 | Fixes; report section | User study (at least 5 users, SUS); fixes | Stage 1 done |
+| 20 to 23 (later) | WiseNET download; map projection; door graph; scoring | Map view; floor plan; accessibility | Stage 2 done |
+
+## Questions to be ready for in the viva
+
+- What real problem does focus mode solve, and how do you stop it being misused
+  (opt-in, roles, audit log, blur)?
+- How did you make the interface usable for people with disabilities, and what did
+  the user study show?
 
 ## Risks for the product
 
