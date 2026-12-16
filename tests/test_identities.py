@@ -91,3 +91,82 @@ def test_local_track_reacquisition_uses_latest_sighting_after_travel_window():
     assert sample(matcher, "b", 1, A, 10).global_id == departed.global_id
     matcher.observe("b", 1, A, 26)
     assert sample(matcher, "b", 2, A, 30).global_id == departed.global_id
+def test_explicit_overlapping_cameras_share_one_global_id():
+    m = GlobalAssociator(cfg(transitions=(Transition('a', 'b', 0, 30, overlap=True),
+                                          Transition('b', 'a', 0, 30, overlap=True))))
+    assert sample(m, 'a', 5, A, 100).global_id == 1
+    follow = sample(m, 'b', 7, A, 100)
+    assert follow.global_id == 1  # one person simultaneously observed from two angles
+    assert not follow.is_new
+
+
+def test_simultaneous_nonoverlapping_cameras_do_not_share_identity():
+    # Even min_seconds=0 doesn't mean simultaneous visibility is physically possible.
+    m = GlobalAssociator(cfg(transitions=(Transition('a', 'b', 0, 20, overlap=False),)))
+    assert sample(m, 'a', 1, A, 100).global_id == 1
+    assert sample(m, 'b', 1, A, 100).global_id == 2
+
+
+def test_unknown_camera_topology_conservatively_rejects_simultaneous_match():
+    m = GlobalAssociator(cfg())
+    assert sample(m, 'a', 1, A, 100).global_id == 1
+    assert sample(m, 'b', 1, A, 101).global_id == 2
+
+
+def test_unstable_appearance_does_not_create_or_match_an_id():
+    m = GlobalAssociator(cfg(min_consensus_similarity=0.85))
+    m.observe('a', 3, A, 100)
+    m.observe('a', 3, B, 100)
+    result = m.observe('a', 3, A, 100)
+    assert result.status == 'uncertain'
+    assert result.global_id is None
+    assert not m.identities
+
+
+def test_cancelled_embeddings_are_uncertain_not_a_crash():
+    m = GlobalAssociator(cfg(min_confirm_samples=2))
+    assert m.observe('a', 3, A, 100).status == 'pending'
+    result = m.observe('a', 3, -A, 100)
+    assert result.status == 'uncertain'
+    assert not m.identities
+
+
+def test_pending_track_appearance_expires_after_long_gap():
+    m = GlobalAssociator(cfg())
+    m.observe('a', 3, B, 100)
+    m.observe('a', 3, B, 100)
+    # A completely different person appears later using the same local ID.
+    assert m.observe('a', 3, A, 120).status == 'pending'
+    assert m.observe('a', 3, A, 120).status == 'pending'
+    assert m.observe('a', 3, A, 120).global_id == 1
+    np.testing.assert_allclose(m.identities[1].templates[0].vector, A)
+
+
+def test_gallery_update_rejects_appearance_drift_from_known_track():
+    m = GlobalAssociator(cfg(template_update_min_similarity=0.9))
+    sample(m, 'a', 3, A, 100)
+    m.observe('a', 3, B, 102)
+    assert len(m.identities[1].templates) == 1
+    np.testing.assert_allclose(m.identities[1].templates[0].vector, A)
+
+
+def test_valid_quick_handoff_not_blocked_by_old_track_ttl():
+    m = GlobalAssociator(cfg(transitions=(Transition('a', 'b', 1, 20),),
+                             active_track_ttl_seconds=3.0,
+                             simultaneous_window_seconds=0.75))
+    assert sample(m, 'a', 1, A, 100).global_id == 1
+    # Still inside local track TTL, but outside the simultaneous sighting window.
+    assert sample(m, 'b', 1, A, 102).global_id == 1
+
+
+def test_consistent_feature_conflict_suppresses_stale_global_label():
+    m = GlobalAssociator(cfg(track_conflict_threshold=0.6,
+                             track_conflict_patience=3))
+    assert sample(m, 'a', 8, A, 100).global_id == 1
+    assert m.observe('a', 8, B, 101).global_id == 1
+    assert m.observe('a', 8, B, 102).global_id == 1
+    last = m.observe('a', 8, B, 103)
+    assert last.status == 'uncertain'
+    assert last.global_id is None
+    assert ('a', 8) not in m.track_to_gid
+    np.testing.assert_allclose(m.identities[1].templates[0].vector, A)

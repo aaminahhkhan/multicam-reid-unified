@@ -4,6 +4,111 @@
 
 > **Research baseline, not perfect recognition.** A global ID is a tracking hypothesis, not a person's verified name. Similar clothing, occlusions, lighting and camera geometry can cause mistakes. Real deployments require consent, data safeguards and benchmarking with labeled multi-camera video.
 
+## FYP scope and repository boundaries
+
+**Project owner:** Amina Khan ([`@aaminahhkhan`](https://github.com/aaminahhkhan)).
+
+This private repository, `aaminahhkhan/multicam-reid-unified`, is Amina's separate workspace for implementing and testing the unified tracker. [`Person-tracking-fyp`](https://github.com/aaminahhkhan/Person-tracking-fyp) is the original FYP repository where Amina and her teammate work together. Keep work in the two repositories separate. For this workstream, make changes only in `multicam-reid-unified`. Treat the original repository as read-only if Amina asks for a comparison; do not edit it or push to it.
+
+## What the demo must show
+
+Run all configured camera views **together in one process and one grid**, whether the inputs are live cameras, recorded files, or a mix. Until live streams are available, replay recordings **as if they were live feeds**: start them together on a shared scene timeline, play at normal speed, and keep the other views running even when the subject is not visible in them. Playing or processing the videos one after another is not an acceptable demo. Testing with two cameras is enough to check the behavior first; testing eight together is a separate performance milestone.
+
+| Scenario | Expected behavior |
+| --- | --- |
+| **Same room, overlapping views** | Two cameras see the same person from different angles at the same time. Each camera may assign its own local track ID, but both should show the same shared global ID for that person. |
+| **Different rooms, non-overlapping views (primary ReID test)** | Camera A sees the person leave. The person is out of sight for a real travel gap, then appears in Camera B. Camera B starts a new local track, but the tracker should recover the same global ID. Do not draw the person in either view during the blind gap. |
+
+Example: `Hall: G0007 → out of view in both feeds → Passageway: G0007`. A global ID links sightings within the run; it is not a name or proof of identity. Include a second consenting volunteer in a later test to check that the tracker does not give different people the same global ID. If a match is ambiguous, leaving it unassigned is better than a false match.
+
+### Record and replay a two-camera trial
+
+1. Place two fixed phones in different spots. Use adjacent rooms or a hall and passageway for the main handoff trial; use two angles in the same room for the overlap trial.
+2. Start both recordings before the walk. You don't need to press Record at the same instant: create a shared marker both phones capture, such as a clap audible in both recordings. Keep both phones recording while the volunteer walks the route **once**, including the time they are out of view.
+3. Line up both clips to the same marker before replay. For example, trim each clip to the marker and check that the starts are aligned. Do not use unrelated clips or separate takes of the walk. Keep footage local and record only consenting participants.
+4. Configure both recordings as `kind: file` in the **same YAML** and launch the app once. Use a non-overlapping transition and a measured travel-time range for the hall-to-passageway test. For simultaneous same-room views, explicitly configure overlap in both directions.
+5. Check and log when the person leaves Camera A, when they appear in Camera B, and their global ID in each view. Note missed detections, ID changes and false matches. Keep timing and accuracy results separate from eight-feed throughput.
+
+For research footage, [CITIC-MTMC](https://github.com/GTEC-UDC/citic-mtmc-dataset) is a candidate for a handoff trial because it includes cameras in separate spaces. Use views from the **same capture** and verify their alignment and the chosen route before using them to score ReID.
+
+**Verified so far:** the offline tests and local eight-file synthetic test verified concurrent capture and dispatch. The synthetic test uses model stand-ins. Real overlapping-view accuracy, real room-to-room matching, phone recording alignment, and throughput with eight real feeds have not been verified. The current file reader paces recordings independently at their native rate; the shared scene timeline is a test requirement, not a claim that the app automatically synchronizes phone footage. Use pre-aligned files for now.
+
+## Improvements: accuracy safeguards and synchronized replay
+
+The pipeline now has extra protection against false global IDs and inconsistent
+recording timestamps:
+
+- **Shared playback clock:** All recorded sources use one replay time zero, even when
+  their video decoders start at slightly different moments. Frames from old footage
+  are skipped when processing falls behind, to avoid displaying stale images.
+- **Clip alignment:** For each `kind: file` source, set `trim_start_seconds` to
+  remove the initial seconds recorded before the shared marker. Example: if camera
+  B recorded 3.25 seconds before the marker and camera A begins at the marker,
+  set camera B's `trim_start_seconds: 3.25`. This aligns scene time. By contrast,
+  `offset_seconds` changes matching timestamps **without** aligning video frames.
+- **Conservative matching:** Different thresholds for cross-camera and same-camera
+  matches, ambiguity checks, and explicit overlap/travel-time constraints.
+  The new `simultaneous_window_seconds` is separate from how long a lost local
+  track is retained, so a real two-second room handoff isn't rejected by a
+  three-second tracking grace period.
+- **Appearance checks:** Multiple ReID feature samples must be consistent before
+  a new global ID is assigned. Expired tentative tracks cannot reuse stale samples.
+  Persistent feature disagreement suppresses an old global-ID label rather than
+  confidently displaying it after a possible identity switch.
+- **Uncertainty is intentional:** An unclear match may remain `pending` or
+  `uncertain` rather than falsely claiming the same person was found.
+
+Example of a synchronized two-camera recording with a measured travel gap:
+
+```yaml
+sources:
+  - {id: hall, kind: file, uri: samples/hall.mp4, fps: 8, trim_start_seconds: 0}
+  - {id: passage, kind: file, uri: samples/passage.mp4, fps: 8, trim_start_seconds: 3.25}
+transitions:
+  - {source: hall, destination: passage, min_seconds: 2, max_seconds: 30}
+replay_start_delay_seconds: 1.0
+min_consensus_similarity: 0.82
+simultaneous_window_seconds: 0.75
+track_conflict_threshold: 0.50
+track_conflict_patience: 3
+```
+
+For *overlapping* views, configure both directed edges with `overlap: true` and
+`min_seconds: 0`. **All matching thresholds are preliminary defaults; they are
+not calibrated accuracy guarantees.** Only recorded files currently share a scene
+replay clock; real feeds use their acquisition timestamps.
+
+### Measure actual false merges and false splits
+
+The project now includes an evaluation tool that compares the tracked global IDs
+against a small hand-labeled CSV. Record an authorized two-camera test, run the
+app with `save_events: true`, and label its local tracks by anonymous volunteer ID:
+
+```csv
+camera_id,local_id,person_id
+hall,1,volunteer_A
+passage,7,volunteer_A
+hall,2,volunteer_B
+```
+
+Save it as `labels.csv`, then run:
+
+```bash
+python tools/evaluate_tracks.py --db outputs/events.db --labels labels.csv
+```
+
+The output reports cross-camera pairwise precision, recall, false merge pairs,
+false split pairs, unlabeled global IDs and track-ID changes. This is a **tracklet
+pairwise evaluation**, not frame-level IDF1 or HOTA. It is meaningful only if you
+label the tracks correctly, include different people as negative examples, and
+test on footage not used for threshold tuning.
+
+**Test coverage:** 27 local offline tests, including real OpenCV recording replay,
+a shared clock, simulated overlapping views, physically impossible encounters,
+uncertain features, valid handoffs, identity drift and metric calculations.
+The actual YOLO and ReID neural networks are still NOT exercised by this suite,
+and there are no measured real-person accuracy improvements yet.
+
 ## Architecture
 
 ```text
@@ -74,7 +179,7 @@ transitions:
 
 Camera transitions are **directed**: declare both directions if needed. When a camera graph is provided, only configured direct transitions are eligible. Set `overlap: true` for overlapping fields of view. With no graph, simultaneous cross-camera appearances are conservatively blocked; this may split identities in overlapping views.
 
-**Important timing note:** File replay timestamps are based on replay start, not embedded capture timestamps. For valid cross-camera travel-time constraints, use synchronized recordings and correct `offset_seconds` values when necessary. Files recorded on different dates cannot be presumed to represent the same tracking session.
+**Important timing note:** File replay follows the native video rate; the configured `fps` controls how often frames are sent for inference. Replay timestamps use each reader's start time, not the original capture timestamp. `offset_seconds` adjusts timestamps used for matching, not which video frames are shown together. Pre-align clips for live-style visual replay.
 
 ## Run
 
@@ -119,7 +224,7 @@ four labelled clips are in [four_camera_test/NEW_SCENES.md](four_camera_test/NEW
 PYTHONPATH=src python -m pytest -q
 ```
 
-The offline suite includes 14 tests: input configuration, bounded queues, global identity handoffs, impossible transitions, ambiguous similarities, eight-source dispatch and an eight-video OpenCV capture integration test.
+The offline suite includes 27 tests: configuration, bounded queues, global-ID handoffs, impossible and overlapping transitions, ambiguity, appearance consistency, synchronized source replay, labeled-track evaluation, eight-source dispatch, and eight-video OpenCV capture.
 
 **The actual YOLO/OSNet models are substituted with deterministic fakes in these tests.** Passing tests does not demonstrate real ReID accuracy or realtime eight-camera GPU throughput.
 
@@ -133,11 +238,9 @@ The offline suite includes 14 tests: input configuration, bounded queues, global
 6. Preview uses local OpenCV, not a web portal. There is no audio analysis, user authentication, manual identity correction or identity-to-person-name database link.
 7. Review model/dependency licenses and obtain permission for real-world tracking. Never commit secret RTSP credentials or personal videos.
 
-## Repo relationship
+## Credit
 
-This is a **separate clean implementation**. The original `aaminahhkhan/Person-tracking-fyp` was read for audit only and remains untouched.
-
-Credit: the joint matcher's ideas of solving each camera's new people together,
-giving every confirmed person an ID, merging only IDs never seen together, and
-correcting swapped labels come from the team's live tracker in
-`Person-tracking-fyp` (`live_tracker.py`). They were re-implemented here, not copied.
+The joint matcher's ideas of solving each camera's new people together, giving
+every confirmed person an ID, merging only IDs never seen together, and correcting
+swapped labels come from the team's live tracker (`live_tracker.py` in
+`Person-tracking-fyp`). They were re-implemented here.

@@ -56,37 +56,60 @@ class GlobalAssociator:
         self.identities: dict[int, Identity] = {}
         self.track_to_gid: dict[tuple[str, int], int] = {}
         self.pending: dict[tuple[str, int], list[np.ndarray]] = defaultdict(list)
+        self.pending_seen: dict[tuple[str, int], float] = {}
+        self.track_conflicts: dict[tuple[str, int], int] = {}
         self.transitions: dict[tuple[str, str], Transition] = {
             (t.source, t.destination): t for t in config.transitions
         }
         self.events: list[tuple[str, str, int]] = []
 
     def _eligible(self, person: Identity, cam: str, tid: int, now: float) -> bool:
+        # A global person cannot occupy two active local tracks in the same view.
         existing = person.current_tracks.get(cam)
-        if existing is not None and existing[0] != tid and abs(now - existing[1]) < self.cfg.active_track_ttl_seconds:
+        if (existing is not None and existing[0] != tid
+                and abs(now - existing[1]) <= self.cfg.active_track_ttl_seconds):
             return False
-        if not self.transitions:
-            # For unknown topology, conservatively assume views do NOT overlap.
-            # Concurrent appearance matches in two different cameras are unsafe.
-            other_live = [ts for camera, ts in person.last_seen.items() if camera != cam
-                          and abs(now - ts) < self.cfg.active_track_ttl_seconds]
-            return not other_live
-        other = [(camera, ts) for camera, ts in person.last_seen.items() if camera != cam]
-        if not other:
+
+        others = [(camera, ts) for camera, ts in person.last_seen.items() if camera != cam]
+        if not others:
             return True
-        previous_cam, previous_ts = max(other, key=lambda item: item[1])
-        t = self.transitions.get((previous_cam, cam))
-        if t is None:
+        if not self.transitions:
+            # With unknown camera geometry, don't assume overlapping sightings
+            # represent the same person merely because clothing matches.
+            return not any(abs(now - ts) <= self.cfg.active_track_ttl_seconds
+                           for _, ts in others)
+
+        # The most recent previous camera must have a physically plausible route.
+        previous_cam, previous_ts = max(others, key=lambda item: item[1])
+        edge = self.transitions.get((previous_cam, cam))
+        if edge is None:
             return False
         elapsed = now - previous_ts
+        ttl = self.cfg.active_track_ttl_seconds
         local_ts = person.last_seen.get(cam)
         if local_ts is not None and local_ts >= previous_ts:
+            # The person was seen in this camera after the other one: a local
+            # track was re-acquired here, not a new handoff.
             if frozenset((previous_cam, cam)) == self.calibrated_pair:
-                return -self.cfg.active_track_ttl_seconds <= now - local_ts <= t.max_seconds
-            return t.overlap or elapsed >= self.cfg.active_track_ttl_seconds
-        if t.overlap:
-            return -self.cfg.active_track_ttl_seconds <= elapsed <= t.max_seconds
-        return t.min_seconds <= elapsed <= t.max_seconds
+                return -ttl <= now - local_ts <= edge.max_seconds
+            return edge.overlap or elapsed >= ttl
+        if edge.overlap:
+            if not -ttl <= elapsed <= edge.max_seconds:
+                return False
+        elif not edge.min_seconds <= elapsed <= edge.max_seconds:
+            return False
+
+        # Crucial: a person cannot be visible at once in two NON-overlapping
+        # cameras. Use the simultaneity window, NOT the longer local-track TTL:
+        # a handoff after a 2-second walk should not be blocked merely because
+        # the old camera kept the lost track alive for 3 seconds.
+        for other_cam, (other_tid, last_time) in person.current_tracks.items():
+            if other_cam == cam or abs(now - last_time) > self.cfg.simultaneous_window_seconds:
+                continue
+            overlap_edge = self.transitions.get((other_cam, cam))
+            if overlap_edge is None or not overlap_edge.overlap:
+                return False
+        return True
 
     def _requires_geometry(self, person: Identity, cam: str, now: float) -> bool:
         return any(
@@ -112,6 +135,16 @@ class GlobalAssociator:
         supported = [similarity_band(v, 2) for v in views.values() if len(v) >= 2]
         return max([similarity_band(person.templates), *supported])
 
+    def _track_score(self, vector: np.ndarray, person: Identity, cam: str) -> float:
+        """How well a crop fits an ID it is already linked to. A geometry-verified
+        ID is compared with its own views from this camera, because the opposite
+        viewpoint can look very different."""
+        same_cam = [t for t in person.templates if t.camera_id == cam]
+        if person.geometry_verified and same_cam:
+            scores = sorted((float(np.dot(vector, t.vector)) for t in same_cam), reverse=True)
+            return float(np.mean(scores[:3]))
+        return self._score(vector, person)
+
     def _threshold(self, person: Identity, cam: str) -> float:
         if person.last_seen:
             latest = max(person.last_seen, key=person.last_seen.__getitem__)
@@ -126,22 +159,28 @@ class GlobalAssociator:
         for person in self.identities.values():
             if person.last_seen and now - max(person.last_seen.values()) > self.cfg.gallery_ttl_seconds:
                 continue
-            if self._eligible(person, cam, tid, now):
-                candidates.append((self._score(embedding, person), person.gid))
-        candidates.sort(reverse=True)
-        best, gid = candidates[0] if candidates else (-1.0, -1)
-        second = candidates[1][0] if len(candidates) > 1 else -1.0
-        threshold = (self._threshold(self.identities[gid], cam) if gid > 0
-                     else self.cfg.cross_camera_threshold)
-        if best >= threshold:
+            if not self._eligible(person, cam, tid, now):
+                continue
+            score = self._score(embedding, person)
+            candidates.append((score, person.gid, self._threshold(person, cam)))
+        # Thresholds vary for same-camera and cross-camera associations. Rank by
+        # margin over each candidate's OWN threshold, not by raw cosine alone.
+        accepted = sorted((c for c in candidates if c[0] >= c[2]),
+                          key=lambda c: (c[0] - c[2], c[0]), reverse=True)
+        if accepted:
+            best, gid, _ = accepted[0]
             if self._requires_geometry(self.identities[gid], cam, now):
                 return Association(None, "uncertain", best)
-            if second > -1 and best - second < self.cfg.ambiguity_margin:
-                return Association(None, "uncertain", best)
+            # An almost equally good alternative is an uncertain identity, not
+            # a forced match. Include all eligible alternative gallery entries.
+            competitor = max((sim for sim, other, _ in candidates if other != gid), default=-1.0)
+            if competitor > best - self.cfg.ambiguity_margin:
+                return Association(None, "uncertain", max(0.0, best))
             return Association(gid, "confirmed", best)
-        if best >= threshold - self.cfg.uncertainty_band:
-            return Association(None, "uncertain", max(0.0, best))
-        return Association(None, "new", max(0.0, best), is_new=True)
+        if any(score >= threshold - self.cfg.uncertainty_band
+               for score, _, threshold in candidates):
+            return Association(None, "uncertain", max(0.0, max(s for s, _, _ in candidates)))
+        return Association(None, "new", max(0.0, max((s for s, _, _ in candidates), default=0.0)), True)
 
     def link_overlap(self, first, second, now: float, embeddings) -> None:
         """Only extend a known ID; never join two already-confirmed identities."""
@@ -178,14 +217,32 @@ class GlobalAssociator:
         existing_gid = self.track_to_gid.get(key)
         if existing_gid is not None:
             person = self.identities[existing_gid]
-            person.last_seen[cam] = max(now, person.last_seen.get(cam, now))
-            person.current_tracks[cam] = (tid, now)
+            similarity = 0.0  # no new similarity measurement if no clean crop this frame
             if embedding is not None:
                 try:
-                    self._add_template(person, cam, unit(embedding), now)
+                    clean_vec = unit(embedding)
+                    similarity = self._track_score(clean_vec, person, cam)
+                    if similarity < self.cfg.track_conflict_threshold:
+                        count = self.track_conflicts.get(key, 0) + 1
+                        self.track_conflicts[key] = count
+                        if count >= self.cfg.track_conflict_patience:
+                            # A local tracker can switch people at a crossing. Avoid
+                            # silently presenting its OLD global ID for the new look.
+                            self.track_to_gid.pop(key, None)
+                            self.track_conflicts.pop(key, None)
+                            if person.current_tracks.get(cam, (None,))[0] == tid:
+                                person.current_tracks.pop(cam, None)
+                            self.pending.pop(key, None)
+                            self.pending_seen.pop(key, None)
+                            return Association(None, "uncertain", max(0.0, similarity))
+                    else:
+                        self.track_conflicts.pop(key, None)
+                        self._add_template(person, cam, clean_vec, now)
                 except ValueError:
                     pass
-            return Association(existing_gid, "confirmed", 1.0)
+            person.last_seen[cam] = max(now, person.last_seen.get(cam, now))
+            person.current_tracks[cam] = (tid, max(now, person.current_tracks.get(cam, (tid, now))[1]))
+            return Association(existing_gid, "confirmed", similarity)
 
         if embedding is None:
             return Association(None, "pending")
@@ -193,6 +250,11 @@ class GlobalAssociator:
             vector = unit(embedding)
         except ValueError:
             return Association(None, "pending")
+        previous = self.pending_seen.get(key)
+        if (previous is not None and
+                (now < previous - 0.15 or now - previous > self.cfg.active_track_ttl_seconds)):
+            self.pending.pop(key, None)  # stale/reused local track: start fresh
+        self.pending_seen[key] = now
         samples = self.pending[key]
         # Avoid an unbounded queue of uncertain observations.
         samples.append(vector)
@@ -200,7 +262,15 @@ class GlobalAssociator:
             del samples[:-max(12, self.cfg.min_confirm_samples * 3)]
         if len(samples) < self.cfg.min_confirm_samples:
             return Association(None, "pending")
-        consensus = unit(np.mean(samples, axis=0))
+        try:
+            consensus = unit(np.mean(samples, axis=0))
+        except ValueError:
+            return Association(None, "uncertain")
+        # Require several consistent appearances BEFORE creating or matching
+        # a global ID. A partly occluded person can otherwise pollute the gallery.
+        coherence = min(float(np.dot(v, consensus)) for v in samples)
+        if coherence < self.cfg.min_consensus_similarity:
+            return Association(None, "uncertain", max(0.0, coherence))
         decision = self._choose(consensus, cam, tid, now)
         if decision.status == "uncertain":
             return decision
@@ -217,6 +287,7 @@ class GlobalAssociator:
 
         self.track_to_gid[key] = gid
         self.pending.pop(key, None)
+        self.pending_seen.pop(key, None)
         person.last_seen[cam] = max(now, person.last_seen.get(cam, now))
         person.current_tracks[cam] = (tid, now)
         self._add_template(person, cam, consensus, now, force=decision.is_new)
@@ -226,11 +297,7 @@ class GlobalAssociator:
         # Update only if consistent with existing gallery; prevent appearance drift.
         same_cam = [t for t in person.templates if t.camera_id == cam]
         if person.templates and not force:
-            if person.geometry_verified and same_cam:
-                scores = sorted((float(np.dot(vector, t.vector)) for t in same_cam), reverse=True)
-                score = float(np.mean(scores[:3]))
-            else:
-                score = self._score(vector, person)
+            score = self._track_score(vector, person, cam)
             if score < self.cfg.template_update_min_similarity:
                 return
         # Keep diversity, not 8 near-identical crops.
@@ -262,7 +329,13 @@ class GlobalAssociator:
             person = self.identities[gid]
             if key[0] not in person.current_tracks or person.current_tracks[key[0]][0] != key[1]:
                 self.track_to_gid.pop(key, None)
-        # Pending tracks still require fresh evidence (bounded by observed frame count).
+                self.track_conflicts.pop(key, None)
+        # Expire pending samples as well; keeping them across a long blind gap
+        # can combine evidence from two distinct people reusing one local ID.
+        for key, seen in list(self.pending_seen.items()):
+            if now - seen > self.cfg.active_track_ttl_seconds:
+                self.pending_seen.pop(key, None)
+                self.pending.pop(key, None)
 
     def snapshot(self) -> dict[int, dict[str, float]]:
         return {gid: dict(item.last_seen) for gid, item in self.identities.items()}

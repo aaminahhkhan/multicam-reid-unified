@@ -20,7 +20,7 @@ from .config import Settings
 from .events import EventLog
 from .identities import GlobalAssociator
 from .inference import CameraTracker, SharedModels, LocalObservation, usable_crop
-from .sources import LatestFrameBus, Packet, capture_source
+from .sources import LatestFrameBus, Packet, ReplayClock, capture_source
 
 LOG = logging.getLogger(__name__)
 
@@ -161,7 +161,11 @@ class Runner:
             self.models = SharedModels(self.cfg)
         if self.cfg.save_events:
             self.history = EventLog(self.cfg.events_db)
-        threads = [threading.Thread(target=capture_source, args=(s, self.bus, self.stop),
+        # A common replay epoch avoids drift from file decoding/open times.
+        # Actual footage must still be pre-aligned to the same recorded event.
+        replay_clock = ReplayClock.after(self.cfg.replay_start_delay_seconds)
+        threads = [threading.Thread(target=capture_source,
+                                    args=(s, self.bus, self.stop, replay_clock),
                                     name=f"capture-{s.id}", daemon=True)
                    for s in self.cfg.sources]
         LOG.info("Starting %s cameras with one detector and one ReID model", len(threads))

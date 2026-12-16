@@ -1,3 +1,8 @@
+# To align independent recordings to a shared marker, set trim_start_seconds per
+# FILE input (e.g. 3.2 to skip 3.2 seconds of pre-marker recording).
+# All file inputs then replay on a single shared clock; offset_seconds only
+# shifts association timestamps, not the video image or replay scheduling.
+# See README for the 2-camera overlap and room-handoff test.
 # One pipeline, up to eight simultaneous sources. Replace all example addresses/paths.
 # File inputs are replayed at their configured fps so they can run alongside live streams.
 # Source types: file, rtsp, http_stream, webcam (integer index), snapshot (JPEG URL).

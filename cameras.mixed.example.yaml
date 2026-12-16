@@ -1,3 +1,5 @@
+# File sources share one replay clock when launched by Runner. Use per-file
+# trim_start_seconds to align footage to the same recorded marker/event.
 # Example of eight sources of different types executing in ONE run.
 # Change URLs, local file names and camera index before running.
 sources:
