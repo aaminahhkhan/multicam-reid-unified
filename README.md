@@ -11,7 +11,9 @@ Final-year project by:
 - **Amina Khan** ([`@aaminahhkhan`](https://github.com/aaminahhkhan)): cross-camera matching, person re-identification, testing and evaluation.
 - **Atiqua Abrar**: person detection and tracking in each camera, live camera input and the user interface.
 
-This repository holds the multi-camera tracking and re-identification part of the FYP. The team's shared FYP repository is [`Person-tracking-fyp`](https://github.com/aaminahhkhan/Person-tracking-fyp).
+This repository holds the multi-camera tracking and re-identification part of the FYP.
+
+**Result videos:** [`successful_videos/`](successful_videos/README.md) (room, walking and bus stop) and [`verified-replays/`](verified-replays/README.md) (three-camera CITIC replays). The team's shared FYP repository is [`Person-tracking-fyp`](https://github.com/aaminahhkhan/Person-tracking-fyp).
 
 ## What the demo must show
 
