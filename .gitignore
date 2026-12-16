@@ -19,3 +19,4 @@ models/*
 *.mkv
 .env
 *.egg-info/
+!successful_videos/*.mp4
