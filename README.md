@@ -165,9 +165,37 @@ python -m venv .venv
 python -m pip install -e ".[test]"
 ```
 
-The app needs **an actual person-reidentification-trained** OSNet checkpoint at `models/osnet_person_reid.pth` (or set `reid_checkpoint` to its path). This is intentionally **not included**. ImageNet-only OSNet weights are not sufficient. YOLO may download detection weights on first use.
+## Models
 
-The code fails clearly if the ReID checkpoint is missing, rather than claiming person identification works without it. Obtain appropriately licensed pretrained weights or train the model on licensed/consented data.
+The weights are not stored in Git (they are large and have their own licences).
+Download them with:
+
+```bash
+python scripts/download_models.py                  # OSNet-AIN trained on MSMT17 (default)
+python scripts/download_models.py --reid market1501
+```
+
+The script uses `gdown` for the Google Drive files and checks each file's SHA-256.
+The MSMT17 and YOLO11n downloads were tested and their hashes match. The Market-1501
+hash is from the file used in the tests; its Drive download was not tested end to end.
+
+| File in `models/` | What it is | Source |
+| --- | --- | --- |
+| `yolo11n.pt` | YOLO11n person detector | [Ultralytics release](https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11n.pt) |
+| `osnet_person_reid.pth` | OSNet-AIN x1.0 person-ReID model trained on **MSMT17** (default, 17.3 MB, SHA-256 `8a07e8da…`) or **Market-1501** (`--reid market1501`, 10.4 MB, SHA-256 `71534dc8…`) | [torchreid model zoo](https://kaiyangzhou.github.io/deep-person-reid/MODEL_ZOO) (Google Drive) |
+
+Which results used which model:
+
+- `verified-replays/` (CITIC): YOLO11n + OSNet-AIN **MSMT17** (hashes in each `manifest.json`).
+- `successful_videos/bus-stop-2-cameras.mp4` and the MEVA tests: YOLO11n + OSNet-AIN **Market-1501**.
+- `successful_videos/` room and walking: YOLO11n + OSNet-AIN Market-1501 (no manifest was saved for these runs).
+
+The code stops with a clear error if the ReID file is missing, instead of claiming
+person identification works without it. ImageNet-only OSNet weights are not enough.
+
+Licences: YOLO11 is AGPL-3.0 ([Ultralytics licence](https://ultralytics.com/license)).
+The torchreid code is MIT. The OSNet weights were trained on the Market-1501 and MSMT17
+datasets, which are for research use; their exact terms have not been checked here.
 
 ## Configure your eight sources
 
@@ -240,7 +268,7 @@ The offline suite includes 62 tests: configuration, bounded queues, global-ID ha
 
 ## Limitations before real deployment
 
-1. Obtain a genuine person-ReID checkpoint; test model-loading compatibility and evaluate accuracy on labeled data.
+1. Fine-tune the ReID model on licensed, consented data from the target site and evaluate it on labelled video.
 2. Benchmark eight live streams on target CPU/GPU: throughput, latency, dropped frames, detection recall, IDF1, HOTA, identity switches and false merges.
 3. Configure camera adjacency, overlap and travel times for the physical site. Improve synchronization for prerecorded footage from independent devices.
 4. The matcher stores global identity galleries **in memory for one run only**; global IDs do not persist across restarts. The event log persists sightings, not identity templates.
