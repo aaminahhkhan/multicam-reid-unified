@@ -13,6 +13,8 @@ Final-year project by:
 
 This repository holds the multi-camera tracking and re-identification part of the FYP.
 
+**Long-term vision:** [`docs/VISION.md`](docs/VISION.md) (the "Smart Hallway": follow one person across cameras, trail, timeline, opt-in student details, alerts, and later a floor map).
+
 **Result videos:** [`successful_videos/`](successful_videos/README.md) (room, walking and bus stop) and [`verified-replays/`](verified-replays/README.md) (three-camera CITIC replays). The team's shared FYP repository is [`Person-tracking-fyp`](https://github.com/aaminahhkhan/Person-tracking-fyp).
 
 ## What the demo must show
