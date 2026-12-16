@@ -73,3 +73,54 @@ def test_clipped_crops_do_not_create_an_id_on_their_own():
     frames = [[track("1", 4, None, crop="clipped")] for _ in range(20)]
     _, result = run(frames)
     assert result["1", 4]["global_id"] is None
+
+
+def blend(first, second, weight):
+    """A vector with a chosen cosine similarity to `first` (second is orthogonal)."""
+    return unit(weight * first + np.sqrt(1 - weight ** 2) * second)
+
+
+def test_person_hidden_in_one_view_is_not_linked_to_a_different_person():
+    # Person A is only visible in camera 1 (hidden behind a pillar in camera 2), and
+    # person B is only visible in camera 2. They look somewhat alike (0.65), and
+    # neither has anyone else to compete with. They must stay two IDs.
+    a, other = np.eye(8)[0], np.eye(8)[1]
+    b = blend(a, other, .65)
+    frames = [[track("1", 1, a), track("2", 4, b)] for _ in range(60)]
+    matcher, result = run(frames)
+    assert result["1", 1]["global_id"] is not None
+    assert result["2", 4]["global_id"] is not None
+    assert result["1", 1]["global_id"] != result["2", 4]["global_id"]
+    assert not matcher.redirect
+
+
+def test_clear_match_with_no_rival_is_still_linked():
+    a = np.eye(8)[0]
+    b = blend(a, np.eye(8)[1], .9)
+    frames = [[track("1", 1, a), track("2", 4, b)] for _ in range(20)]
+    _, result = run(frames)
+    assert result["1", 1]["global_id"] == result["2", 4]["global_id"] is not None
+
+
+def test_person_who_leaves_and_returns_gets_the_old_id_back():
+    a, b = np.eye(8)[0], np.eye(8)[1]
+    # Person a and person b are seen together, then a leaves camera 1. When a comes
+    # back the local tracker gives a fresh local ID. The first crops after the
+    # return look different (turned away, in shadow), so a new ID is made at first.
+    first = [[track("1", 1, a), track("1", 2, b)] for _ in range(20)]
+    away = [[track("1", 2, b)] for _ in range(10)]
+    returned = [[track("1", 3, blend(a, np.eye(8)[2], .75 if n < 8 else .92)), track("1", 2, b)]
+                for n in range(40)]
+    matcher, result = run(first + away + returned)
+    assert matcher.resolve(result["1", 3]["global_id"]) == matcher.resolve(1)
+    assert result["1", 3]["global_id"] != result["1", 2]["global_id"]
+
+
+def test_ids_seen_together_are_never_regrouped():
+    # Twins: almost the same look, always on screen together in camera 1.
+    a = np.eye(8)[0]
+    twin = blend(a, np.eye(8)[1], .97)
+    frames = [[track("1", 1, a), track("1", 2, twin)] for _ in range(40)]
+    matcher, result = run(frames)
+    assert result["1", 1]["global_id"] != result["1", 2]["global_id"]
+    assert not matcher.redirect

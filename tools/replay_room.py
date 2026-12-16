@@ -325,11 +325,15 @@ def main():
     parser.add_argument("--light-weights", type=Path)
     parser.add_argument("--start-frame", type=int, default=0)
     parser.add_argument("--step", type=int, default=3)
+    parser.add_argument("--imgsz", type=int, default=480,
+                        help="Detector input size (larger finds small or far people, but is slower)")
     parser.add_argument("--threads", type=int, default=2)
     parser.add_argument("--labels", type=Path)
     parser.add_argument("--export", action="store_true")
     parser.add_argument("--export-mode", default=None)
     args = parser.parse_args()
+    if args.imgsz < 320 or args.imgsz % 32:
+        parser.error("--imgsz must be a multiple of 32 and at least 320")
     if args.step < 1 or args.start_frame < 0 or args.threads < 1:
         parser.error("Invalid frame or CPU settings")
     if not args.osnet.is_file() or (args.light_weights and not args.light_weights.is_file()):
@@ -359,7 +363,7 @@ def main():
     if args.distant_floor and not homographies:
         parser.error("--distant-floor requires --calibration")
     args.output.mkdir(parents=True, exist_ok=True)
-    settings = Settings(sources=(), detector_weights=args.detector, detector_imgsz=480,
+    settings = Settings(sources=(), detector_weights=args.detector, detector_imgsz=args.imgsz,
                         batch_size=4, reid_checkpoint=str(args.osnet),
                         transitions=tuple(Transition(a, b, overlap=True) for pair in overlap
                                           for a, b in permutations(pair, 2))
@@ -374,6 +378,7 @@ def main():
                    if args.light_weights else None, "detector": digest(args.detector)
                    if Path(args.detector).exists() else args.detector,
                    "start": args.start_frame, "stop": args.stop_frame, "step": args.step, "threads": args.threads,
+                   "imgsz": args.imgsz,
                    "observation_version": 2}
     payload = json.loads(cache.read_text()) if cache.is_file() else {}
     if payload.get("fingerprint") == fingerprint:

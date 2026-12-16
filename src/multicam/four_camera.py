@@ -237,7 +237,7 @@ def find_videos(folder: Path) -> list[Path]:
 
 def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: float = 0,
            calibration: Path | None = None, videos: Path | None = None,
-           matcher: str = "joint") -> Path:
+           matcher: str = "joint", detector_size: int = 640) -> Path:
     folder = root / "four_camera_test"
     if videos is None:
         files = [folder / "videos" / f"{cam}.mp4" for cam in CAMERAS]
@@ -273,6 +273,7 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
             detector_weights=str(root / "models" / "yolo11n.pt"),
             reid_checkpoint=str(root / "models" / "osnet_person_reid.pth"),
             preview_tile_width=352,
+            detector_imgsz=detector_size,
         )
         if not Path(config.detector_weights).is_file():
             raise FileNotFoundError(config.detector_weights)
@@ -391,14 +392,20 @@ def main():
     parser.add_argument("--matcher", choices=("joint", "appearance"), default="joint",
                         help="Matcher without calibration: joint (default, for new scenes) "
                              "or appearance (the older one-by-one matcher)")
+    parser.add_argument("--detector-size", type=int, default=640,
+                        help="Detector input size. Use 960 for 1280-wide or larger security "
+                             "footage, where people are small (slower on CPU)")
     args = parser.parse_args()
+    if args.detector_size < 320 or args.detector_size % 32:
+        parser.error("--detector-size must be a multiple of 32 and at least 320")
     if args.max_seconds is not None and (not math.isfinite(args.max_seconds) or args.max_seconds <= 0):
         parser.error("--max-seconds must be positive")
     if not math.isfinite(args.start_seconds) or args.start_seconds < 0:
         parser.error("--start-seconds must be nonnegative")
     try:
         replay(Path(__file__).resolve().parents[2], not args.no_preview, args.max_seconds,
-               args.start_seconds, args.calibration, args.videos, args.matcher)
+               args.start_seconds, args.calibration, args.videos, args.matcher,
+               args.detector_size)
     except (ValueError, ImportError, OSError, RuntimeError, cv2.error) as exc:
         parser.exit(1, f"{exc}\n")
 

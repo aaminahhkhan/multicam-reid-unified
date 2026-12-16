@@ -14,6 +14,13 @@ camera has very different light, that margin rarely appears, so most people stay
   people who left that camera earlier (re-entry).
 * Safe merging: two IDs are joined only when strong joint evidence says so and
   the two IDs were never seen in the same camera at the same moment.
+* "Not there" is an option: a person is often hidden in the other view (behind a
+  pillar, out of frame, missed by the detector). A link must beat that option,
+  so a pair with no rival still needs a clearly high score (`absent`).
+* Regrouping: a person who leaves and comes back, or whose local track restarts,
+  may get a second ID. IDs that were never seen together, whose stored crops agree
+  strongly, and that look clearly more alike than anyone known to be a different
+  person, are joined again (`regroup`).
 
 The joint assignment, "everyone gets an ID", and the "never seen together"
 merge rule follow the live tracker in the team's Person-tracking project
@@ -35,11 +42,21 @@ class JointIDs(SynchronizedIDs):
     def __init__(self, overlap, *, window=12, floor=.55, evidence=.30, min_hits=3,
                  decay=.95, margin=.03, solo_after=6, gallery_threshold=.80,
                  gallery_margin=.06, merge_evidence=None, switch_margin=.15, homographies=None,
-                 floor_radius=.6):
+                 floor_radius=.6, absent=.68, regroup=.83, regroup_margin=.04,
+                 regroup_every=5, regroup_min=6):
         super().__init__(overlap, window=window, threshold=floor, margin=margin,
                          homographies=homographies, floor_radius=floor_radius)
         self.floor = floor
+        # A person is often missing from the other view (hidden behind a pillar,
+        # out of frame or not detected). A link must beat that "not there" option,
+        # not only the other people, so a lone pair needs a clearly high score.
+        self.absent = max(floor, absent)
         self.required = evidence
+        self.regroup = regroup
+        self.regroup_margin = regroup_margin
+        self.regroup_every = regroup_every
+        self.regroup_min = regroup_min
+        self.frames_seen = 0
         self.min_hits = min_hits
         self.decay = decay
         self.solo_after = solo_after
@@ -80,7 +97,7 @@ class JointIDs(SynchronizedIDs):
                 continue
             rivals = [v for k, v in enumerate(scores[i]) if k != j and np.isfinite(v)]
             rivals += [v for k, v in enumerate(scores[:, j]) if k != i and np.isfinite(v)]
-            found.append((i, j, scores[i, j] - max(rivals, default=self.floor)))
+            found.append((i, j, scores[i, j] - max(rivals + [self.absent])))
         return found
 
     def _gallery_match(self, key, vectors, active):
@@ -148,6 +165,53 @@ class JointIDs(SynchronizedIDs):
         for pair in [p for p in self.support if key in p]:
             self.support.pop(pair)
             self.hits.pop(pair, None)
+
+    def _gallery_similarity(self, first, second):
+        """Median best-match score between the stored crops of two IDs (both ways).
+        The median ignores a few lucky crop pairs, so look-alikes score lower than
+        two IDs that really hold the same person."""
+        a = np.stack([v for _, v in self.gallery[first]])
+        b = np.stack([v for _, v in self.gallery[second]])
+        tests = a @ b.T
+        return float(np.median(np.concatenate((tests.max(axis=1), tests.max(axis=0)))))
+
+    def _regroup(self):
+        """Join IDs that are one person who left and came back (or whose local
+        track restarted). Two IDs are joined only when they were never seen in one
+        camera at the same moment, their stored crops agree strongly, and each
+        looks clearly more like the other than like anyone known to be a
+        different person."""
+        alive = sorted(g for g, items in self.gallery.items()
+                       if g not in self.redirect and len(items) >= self.regroup_min)
+        if len(alive) < 2:
+            return
+        cache = {}
+
+        def similarity(x, y):
+            pair = (min(x, y), max(x, y))
+            if pair not in cache:
+                cache[pair] = self._gallery_similarity(*pair)
+            return cache[pair]
+
+        def different(x):
+            return {y for pair in self.together if x in pair for y in pair if y != x}
+
+        candidates = []
+        for x, y in combinations(alive, 2):
+            if (x, y) in self.together:
+                continue
+            score = similarity(x, y)
+            if score < self.regroup:
+                continue
+            rivals = [similarity(x, z) for z in different(y) if z in alive and z != x]
+            rivals += [similarity(y, z) for z in different(x) if z in alive and z != y]
+            if score - max(rivals, default=-1.) >= self.regroup_margin:
+                candidates.append((score, x, y))
+        for _, x, y in sorted(candidates, reverse=True):
+            x, y = self.resolve(x), self.resolve(y)
+            if x == y or tuple(sorted((x, y))) in self.together:
+                continue
+            self._merge(x, y)
 
     def _merge(self, keep, drop):
         keep, drop = sorted((keep, drop))
@@ -282,6 +346,10 @@ class JointIDs(SynchronizedIDs):
         for ids in per_camera.values():
             for x, y in combinations(sorted(ids), 2):
                 self.together.add((x, y))
+        self.frames_seen += 1
+        if self.regroup_every and self.frames_seen % self.regroup_every == 0:
+            self._regroup()
+            per_camera = active_ids()
         for key in keys:
             if key in self.bindings:
                 gid = self.resolve(self.bindings[key])
