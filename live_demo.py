@@ -1,8 +1,11 @@
 """TEST ONLY: real person boxes, fake per-camera IDs, plus the Focus Mode UI.
 
-Run from the project root:  python live_demo.py
+Run from the project root:
+    python live_demo.py
+    python live_demo.py --videos D:\\path\\to\\folder
 No cross-camera matching: each camera gets its own IDs.
 """
+import argparse
 import glob
 import json
 import os
@@ -19,9 +22,17 @@ CAMERAS = ["camera_1", "camera_2", "camera_3", "camera_4"]
 
 
 def main():
-    caps = [cv2.VideoCapture(f"four_camera_test/videos/{c}.mp4") for c in CAMERAS]
+    parser = argparse.ArgumentParser(description="TEST-ONLY live Focus Mode demo")
+    parser.add_argument(
+        "--videos",
+        default="four_camera_test/videos",
+        help="Folder containing camera_1.mp4 to camera_4.mp4 (default: four_camera_test/videos)",
+    )
+    args = parser.parse_args()
+
+    caps = [cv2.VideoCapture(os.path.join(args.videos, f"{c}.mp4")) for c in CAMERAS]
     if not all(c.isOpened() for c in caps):
-        sys.exit("Videos not found. Run this from the project root folder.")
+        sys.exit(f"Videos not found in {args.videos}. Expected camera_1.mp4 to camera_4.mp4.")
 
     local = sorted(glob.glob("yolo*n.pt") + glob.glob("models/yolo*n.pt"))
     weights = local[0] if local else "yolov8n.pt"
@@ -59,7 +70,7 @@ def main():
                 if not ok:
                     return
                 stamp = time.time()
-                result = model.track(frame, persist=True, classes=[0], conf=0.35,
+                result = model.track(frame, persist=True, classes=[0], conf=0.2,
                                      imgsz=416, tracker="bytetrack.yaml", verbose=False)[0]
                 boxes = []
                 if result.boxes.id is not None:

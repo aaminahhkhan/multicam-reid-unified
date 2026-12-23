@@ -133,6 +133,7 @@ def create_app(store: LiveFocusStore | None = None) -> FastAPI:
             focus_global_id=resolved_focus,
             trail_points=trail_pts,
             blur_method=blur_method,
+            boxes_valid=pkt.boxes_valid,
             show_trail=show_trail,
         )
 

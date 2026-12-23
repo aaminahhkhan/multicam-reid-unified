@@ -236,12 +236,13 @@ def test_no_future_rows_used(tmp_path: Path):
     assert trail["came_from"]["from_camera"] == "camera_1"
 
 
-def test_focus_mode_blurs_whole_frame_for_pending_and_missing(tmp_path: Path):
+def test_focus_mode_blurs_pending_strongly_and_invalid_boxes_whole_frame(tmp_path: Path):
     db_path = tmp_path / "live_blur.db"
     conn = _create_live_db(db_path)
     raw, jpeg = _checker_jpeg()
     now = 200.0
 
+    # Pending selected target -> target is strongly blurred; background is lightly blurred/dimmed
     _upsert_frame(conn, "camera_1", now, jpeg, [
         {"local_id": 1, "global_id": 1, "status": "pending", "bbox": [40, 40, 120, 180]},
     ])
@@ -251,9 +252,10 @@ def test_focus_mode_blurs_whole_frame_for_pending_and_missing(tmp_path: Path):
         params={"camera_id": "camera_1", "focus_id": 1, "blur_method": "both", "show_trail": "false"},
     )
     img_pending = cv2.imdecode(np.frombuffer(resp_pending.content, dtype=np.uint8), cv2.IMREAD_COLOR)
-    assert float(np.mean(np.abs(img_pending[10:60, 220:290].astype(float) - raw[10:60, 220:290].astype(float)))) > 20.0
-    assert float(np.mean(np.abs(img_pending[70:150, 60:100].astype(float) - raw[70:150, 60:100].astype(float)))) > 20.0
+    assert float(np.std(img_pending[70:150, 60:100])) < 15.0
+    assert float(np.mean(np.abs(img_pending[10:60, 220:290].astype(float) - raw[10:60, 220:290].astype(float)))) > 15.0
 
+    # Confirmed target -> target box sharp, bystander strongly blurred
     _upsert_frame(conn, "camera_1", now, jpeg, [
         {"local_id": 1, "global_id": 1, "status": "confirmed", "bbox": [40, 40, 120, 180]},
         {"local_id": 2, "global_id": 2, "status": "confirmed", "bbox": [180, 40, 260, 180]},
@@ -265,6 +267,20 @@ def test_focus_mode_blurs_whole_frame_for_pending_and_missing(tmp_path: Path):
     img_conf = cv2.imdecode(np.frombuffer(resp_conf.content, dtype=np.uint8), cv2.IMREAD_COLOR)
     assert float(np.std(img_conf[70:150, 60:100])) > 50.0
     assert float(np.std(img_conf[70:150, 200:240])) < 15.0
+
+    # Invalid/malformed detection JSON -> WHOLE frame strongly blurred
+    conn.execute(
+        "UPDATE live_frames SET boxes = ? WHERE camera_id = 'camera_1'",
+        ("{not valid json",),
+    )
+    conn.commit()
+    resp_bad = client.get(
+        "/api/frame",
+        params={"camera_id": "camera_1", "focus_id": 1, "blur_method": "both", "show_trail": "false"},
+    )
+    img_bad = cv2.imdecode(np.frombuffer(resp_bad.content, dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert float(np.std(img_bad[70:150, 60:100])) < 15.0
+    assert float(np.std(img_bad[10:60, 220:290])) < 15.0
     conn.close()
 
 

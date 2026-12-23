@@ -54,6 +54,7 @@ class LiveFramePacket:
     online: bool
     frame: np.ndarray | None
     observations: list[ObservationRecord]
+    boxes_valid: bool = True
 
 
 @dataclass(frozen=True)
@@ -69,35 +70,61 @@ class IdCorrection:
     since: float | None
 
 
-def _parse_live_boxes(camera_id: str, timestamp: float, boxes_json: str | None) -> list[ObservationRecord]:
-    if not boxes_json:
-        return []
+def _parse_live_boxes_checked(
+    camera_id: str,
+    timestamp: float,
+    boxes_json: str | None,
+) -> tuple[list[ObservationRecord], bool]:
+    """Parse `boxes` JSON and report whether detection data was valid.
+
+    An empty JSON list `"[]"` is valid (0 people detected).
+    `None`, empty string, malformed JSON, non-list JSON, or invalid entries return
+    `boxes_valid=False` so focus mode blurs the whole frame strongly.
+    """
+    if boxes_json is None or not str(boxes_json).strip():
+        return [], False
     try:
         raw_boxes = json.loads(boxes_json)
     except (TypeError, ValueError):
-        return []
+        return [], False
     if not isinstance(raw_boxes, list):
-        return []
+        return [], False
     parsed: list[ObservationRecord] = []
+    valid = True
     for entry in raw_boxes:
         if not isinstance(entry, dict):
+            valid = False
             continue
         bbox = entry.get("bbox")
         if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+            valid = False
+            continue
+        try:
+            coords = tuple(float(v) for v in bbox[:4])
+        except (TypeError, ValueError):
+            valid = False
             continue
         gid = entry.get("global_id")
         status = str(entry.get("status", "pending"))
         conf = entry.get("confidence")
-        conf_val = float(conf) if conf is not None else (0.95 if is_confirmed_status(status) else 0.0)
+        try:
+            conf_val = float(conf) if conf is not None else (0.95 if is_confirmed_status(status) else 0.0)
+        except (TypeError, ValueError):
+            conf_val = 0.0
         parsed.append(ObservationRecord(
             timestamp=float(timestamp),
             camera_id=str(camera_id),
             local_id=int(entry.get("local_id", 0)),
             global_id=int(gid) if gid is not None else None,
-            bbox=tuple(float(v) for v in bbox[:4]),
+            bbox=coords,
             status=status,
             confidence=conf_val,
         ))
+    return parsed, valid
+
+
+def _parse_live_boxes(camera_id: str, timestamp: float, boxes_json: str | None) -> list[ObservationRecord]:
+    parsed, _ = _parse_live_boxes_checked(camera_id, timestamp, boxes_json)
     return parsed
 
 
@@ -454,7 +481,7 @@ class LiveFocusStore:
                 frame=None,
                 observations=[],
             )
-        raw_obs = _parse_live_boxes(str(cam), ts_val, boxes_json)
+        raw_obs, boxes_valid = _parse_live_boxes_checked(str(cam), ts_val, boxes_json)
         redirect, unlinked = _build_correction_state(self._corrections, ts_val)
         obs = _apply_corrections_to_obs(raw_obs, redirect, unlinked)
         return LiveFramePacket(
@@ -464,6 +491,7 @@ class LiveFocusStore:
             online=True,
             frame=frame,
             observations=obs,
+            boxes_valid=boxes_valid,
         )
 
     def snapshot_state(self) -> dict:

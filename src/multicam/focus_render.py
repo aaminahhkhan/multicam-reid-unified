@@ -353,6 +353,45 @@ def draw_label_badge(
     )
 
 
+DEFAULT_BLUR_PAD_RATIO = 0.2
+DEFAULT_BG_BLUR_KSIZE = 9
+DEFAULT_BG_DIM_FACTOR = 0.72
+
+
+def pad_bbox(
+    bbox: Sequence[float],
+    width: int,
+    height: int,
+    pad_ratio: float = DEFAULT_BLUR_PAD_RATIO,
+) -> tuple[int, int, int, int] | None:
+    """Expand a bbox by `pad_ratio` (default 20%) on each side and clip to frame bounds."""
+    x1, y1, x2, y2 = (float(v) for v in bbox[:4])
+    bw = max(0.0, x2 - x1)
+    bh = max(0.0, y2 - y1)
+    if bw <= 0 or bh <= 0:
+        return None
+    pad_x = bw * pad_ratio
+    pad_y = bh * pad_ratio
+    return _clip_bbox((x1 - pad_x, y1 - pad_y, x2 + pad_x, y2 + pad_y), width, height)
+
+
+def light_blur_dim_frame(
+    frame: np.ndarray,
+    ksize: int = DEFAULT_BG_BLUR_KSIZE,
+    dim: float = DEFAULT_BG_DIM_FACTOR,
+) -> np.ndarray:
+    """Apply a light blur and gentle dim so the room stays readable while hardening privacy."""
+    h, w = frame.shape[:2]
+    k = max(3, int(ksize))
+    if k % 2 == 0:
+        k += 1
+    kx = max(3, min(k, w | 1))
+    ky = max(3, min(k, h | 1))
+    blurred = cv2.GaussianBlur(frame, (kx, ky), 0)
+    factor = max(0.1, min(1.0, float(dim)))
+    return np.clip(blurred.astype(np.float32) * factor, 0, 255).astype(np.uint8)
+
+
 def render_live_focus_frame(
     frame: np.ndarray,
     observations: Sequence[ObservationRecord],
@@ -361,25 +400,38 @@ def render_live_focus_frame(
     *,
     blur_method: str = "blur",
     blur_ksize: int = 51,
+    blur_pad_ratio: float = DEFAULT_BLUR_PAD_RATIO,
+    bg_blur_ksize: int = DEFAULT_BG_BLUR_KSIZE,
+    bg_dim_factor: float = DEFAULT_BG_DIM_FACTOR,
+    boxes_valid: bool = True,
     show_trail: bool = True,
 ) -> np.ndarray:
     """Render one clean live camera frame.
 
     In focus mode (`focus_global_id is not None`):
-    - Blurs the **entire** frame first (background + all other people + unconfirmed boxes).
-    - Keeps sharp **only** confirmed boxes matching `focus_global_id` from this exact frame.
-    - Pending, uncertain, tentative, unassigned, or missing -> returns a fully blurred frame.
-    - Draws a short, thin trail only for the focused person (when `show_trail` is True).
+    - If detection data is missing/invalid (`boxes_valid=False`), blurs the whole frame strongly.
+    - Otherwise applies a light blur/dim to the background so the room stays readable.
+    - Strongly blurs every other detected person (all statuses) and any unconfirmed match
+      with ~20% padding around each box.
+    - Keeps sharp ONLY confirmed boxes matching `focus_global_id` from this exact frame.
     """
     h, w = frame.shape[:2]
 
     if focus_global_id is not None:
-        confirmed_focused = [
-            obs for obs in observations
-            if obs.global_id is not None
-            and int(obs.global_id) == int(focus_global_id)
-            and is_confirmed_status(obs.status)
-        ]
+        if not boxes_valid:
+            return blur_whole_frame(frame, method=blur_method, ksize=blur_ksize)
+
+        confirmed_focused: list[ObservationRecord] = []
+        to_blur: list[ObservationRecord] = []
+        for obs in observations:
+            if (
+                obs.global_id is not None
+                and int(obs.global_id) == int(focus_global_id)
+                and is_confirmed_status(obs.status)
+            ):
+                confirmed_focused.append(obs)
+            else:
+                to_blur.append(obs)
 
         sharp_crops: list[tuple[tuple[int, int, int, int], np.ndarray]] = []
         for obs in confirmed_focused:
@@ -388,8 +440,16 @@ def render_live_focus_frame(
                 x1, y1, x2, y2 = clipped
                 sharp_crops.append((clipped, frame[y1:y2, x1:x2].copy()))
 
-        out = blur_whole_frame(frame, method=blur_method, ksize=blur_ksize)
+        # Light blur/dim on the background so the hallway stays readable.
+        out = light_blur_dim_frame(frame, ksize=bg_blur_ksize, dim=bg_dim_factor)
 
+        # Strongly blur every other person (and any unconfirmed target box) with ~20% padding.
+        for obs in to_blur:
+            padded = pad_bbox(obs.bbox, w, h, pad_ratio=blur_pad_ratio)
+            if padded is not None:
+                blur_region(out, padded, method=blur_method, ksize=blur_ksize)
+
+        # Restore sharp pixels for confirmed focused target so padded bystander blurs never clip them.
         for (x1, y1, x2, y2), crop in sharp_crops:
             out[y1:y2, x1:x2] = crop
 

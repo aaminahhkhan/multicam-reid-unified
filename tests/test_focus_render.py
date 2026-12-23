@@ -12,6 +12,7 @@ from multicam.focus_render import (
     draw_trail,
     foot_point,
     format_global_id,
+    pad_bbox,
     plain_status_label,
     render_live_focus_frame,
     split_trail_segments,
@@ -68,6 +69,13 @@ def test_blur_region_grey_mode_desaturates():
     assert np.array_equal(roi[:, :, 1], roi[:, :, 2])
 
 
+def test_pad_bbox_expands_by_20_percent():
+    # 100x100 box -> +20 px on each side
+    assert pad_bbox((100, 100, 200, 200), 400, 400, pad_ratio=0.2) == (80, 80, 220, 220)
+    # Clipped cleanly to frame edges
+    assert pad_bbox((5, 5, 55, 55), 320, 240, pad_ratio=0.2) == (0, 0, 65, 65)
+
+
 def test_render_live_focus_frame_keeps_only_confirmed_target_sharp():
     frame = _checker_frame()
     obs = [
@@ -79,11 +87,27 @@ def test_render_live_focus_frame_keeps_only_confirmed_target_sharp():
         frame, obs, focus_global_id=1, trail_points=[(1.0, 50.0, 180.0)],
         blur_method="both", show_trail=True,
     )
+    # Confirmed selected person stays sharp
     assert np.array_equal(out[70:150, 35:65], frame[70:150, 35:65])
+    # Bystander (with 20% padding) is strongly blurred/greyed
     assert not np.array_equal(out[70:150, 135:165], frame[70:150, 135:165])
-    assert not np.array_equal(out[70:150, 235:265], frame[70:150, 235:265])
-    # Background is blurred too
-    assert not np.array_equal(out[5:25, 220:300], frame[5:25, 220:300])
+    assert float(np.std(out[70:150, 135:165])) < 15.0
+    # 20% padded halo outside bystander box (x=112..118) is also strongly blurred/greyed
+    assert float(np.std(out[70:150, 112:118])) < 15.0
+    # Background is lightly blurred + dimmed (still retains more texture than strongly blurred people)
+    bg_roi = out[5:25, 220:300]
+    assert not np.array_equal(bg_roi, frame[5:25, 220:300])
+    assert float(np.std(bg_roi)) > float(np.std(out[70:150, 135:165]))
+
+
+def test_render_live_focus_frame_invalid_boxes_blurs_whole_frame():
+    frame = _checker_frame()
+    obs = [ObservationRecord(1.0, "cam1", 1, 1, (40, 40, 120, 180), status="confirmed")]
+    out = render_live_focus_frame(
+        frame, obs, focus_global_id=1, blur_method="both", boxes_valid=False
+    )
+    assert float(np.std(out[70:150, 60:100])) < 15.0
+    assert float(np.std(out[5:25, 220:300])) < 15.0
 
 
 def test_overlapping_bystander_never_blurs_focused_person():
