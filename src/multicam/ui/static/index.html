@@ -3,49 +3,56 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Smart Hallway — Live Control Room</title>
+  <title>Smart Hallway — Focus Mode</title>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-  <a class="skip-link" href="#camera-grid">Skip to camera grid</a>
+  <a class="skip-link" href="#camera-grid">Skip to cameras</a>
 
   <div class="console-shell">
     <header class="topbar" role="banner">
       <div class="topbar-brand">
-        <span class="brand-dot is-live" aria-hidden="true"></span>
-        <h1>SMART HALLWAY</h1>
-        <span class="live-mode-badge">LIVE</span>
-        <span id="source-badge" class="source-pill">Connecting…</span>
+        <span class="live-indicator" aria-label="Live feed active">
+          <span class="live-dot" aria-hidden="true"></span>
+          LIVE
+        </span>
+        <h1>Smart Hallway</h1>
       </div>
 
-      <div class="topbar-center">
-        <div id="focus-status-pill" class="focus-pill" role="status" aria-live="polite">
-          OVERVIEW MODE — SELECT A PERSON
-        </div>
-      </div>
+      <nav class="people-bar" aria-label="People in view">
+        <div id="identity-list" class="identity-list" role="list"></div>
+      </nav>
 
-      <div class="topbar-right">
-        <time id="live-clock" class="clock-readout" aria-label="Current system time">--:--:--</time>
-        <button id="clear-focus-btn" class="btn btn-exit" type="button" disabled>
-          Exit focus (Esc)
+      <div class="topbar-actions">
+        <button id="show-everyone-btn" class="btn btn-exit" type="button" disabled>
+          Show everyone
+        </button>
+        <button
+          id="more-toggle-btn"
+          class="btn btn-secondary"
+          type="button"
+          aria-expanded="false"
+          aria-controls="more-panel"
+        >
+          More
         </button>
       </div>
     </header>
 
     <main class="workspace">
-      <section class="grid-pane" aria-label="Live camera feeds">
+      <section class="grid-pane" aria-label="Camera feeds">
         <div id="camera-grid" class="camera-grid"></div>
       </section>
 
-      <aside class="side-panel" aria-label="Target inspector and camera history">
+      <aside id="more-panel" class="more-panel" aria-label="Details and options" hidden>
         <section class="panel-card" aria-labelledby="target-heading">
-          <h2 id="target-heading" class="panel-heading">Selected target</h2>
-          <div id="selected-id-box" class="selected-id-box">
-            <span class="muted-text">None selected. Click a person in any live camera or pick an ID below.</span>
+          <h2 id="target-heading" class="panel-heading">Selected person</h2>
+          <div id="selected-id-box" class="selected-id-box" role="status" aria-live="polite">
+            <span class="muted-text">Everyone shown. Click a person or ID button to focus.</span>
           </div>
           <dl class="target-meta">
             <div class="meta-row">
-              <dt>Current camera</dt>
+              <dt>In camera</dt>
               <dd id="meta-current-cam">—</dd>
             </div>
             <div class="meta-row">
@@ -60,43 +67,37 @@
         </section>
 
         <section class="panel-card" aria-labelledby="history-heading">
-          <h2 id="history-heading" class="panel-heading">Camera history (past only)</h2>
+          <h2 id="history-heading" class="panel-heading">Latest camera changes</h2>
           <ol id="camera-history-list" class="history-list" aria-live="polite">
-            <li class="muted-text">Select a target to view past camera visits.</li>
+            <li class="muted-text">Select a person to see recent camera moves.</li>
           </ol>
         </section>
 
-        <section class="panel-card panel-identities" aria-labelledby="ids-heading">
-          <h2 id="ids-heading" class="panel-heading">Tracked IDs</h2>
-          <p class="panel-sub">Global IDs are numbers, not names. Focus stays ON until Exit focus / Esc.</p>
-          <div id="identity-list" class="identity-list" role="list"></div>
+        <section class="panel-card" aria-labelledby="options-heading">
+          <h2 id="options-heading" class="panel-heading">Display options</h2>
+          <div class="option-row">
+            <label for="blur-method">Focus blur</label>
+            <select id="blur-method" aria-label="How to blur frame and other people in focus mode">
+              <option value="blur">Blur</option>
+              <option value="grey">Grey out</option>
+              <option value="both">Blur + grey</option>
+            </select>
+          </div>
+          <label class="checkbox-label">
+            <input id="show-trail" type="checkbox" checked>
+            Show recent trail
+          </label>
+          <label class="checkbox-label">
+            <input id="full-trail" type="checkbox">
+            Show full path
+          </label>
         </section>
 
         <p class="disclaimer">
-          Research prototype — tracking hypotheses may contain errors. Always verify before acting.
+          Research prototype — IDs are tracking hypotheses, not names. Always verify before acting.
         </p>
       </aside>
     </main>
-
-    <footer class="transport-bar" aria-label="Live display controls">
-      <div class="live-poll-status" aria-live="polite">
-        <span class="poll-dot" aria-hidden="true"></span>
-        <span id="poll-status-text">Polling live feeds…</span>
-      </div>
-
-      <div class="transport-options">
-        <label for="blur-method" class="opt-label">Focus blur</label>
-        <select id="blur-method" aria-label="How to blur frame and other people in focus mode">
-          <option value="blur">Blur</option>
-          <option value="grey">Grey out</option>
-          <option value="both">Blur + grey</option>
-        </select>
-        <label class="checkbox-label">
-          <input id="show-trail" type="checkbox" checked>
-          Show trail
-        </label>
-      </div>
-    </footer>
   </div>
 
   <script src="/static/app.js"></script>

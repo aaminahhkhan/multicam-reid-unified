@@ -1,8 +1,9 @@
 """FastAPI server for the live-only Smart Hallway Focus Mode UI.
 
-Reads strictly from `live_frames` and past `observations` (`timestamp <= frame.timestamp`)
-in the WAL SQLite database via `LiveFocusStore`. Never serves saved video files, never
-uses future rows, never exports MP4s, and never sends an unblurred frame in focus mode.
+Reads strictly from `live_frames`, incremental `observations`, and `id_corrections`
+(`timestamp <= frame.timestamp`) in the WAL SQLite DB via `LiveFocusStore`.
+Never serves saved videos, never uses future rows, and never sends an unblurred
+frame in focus mode.
 """
 from __future__ import annotations
 
@@ -15,9 +16,8 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from ..focus_render import (
+    DEFAULT_RECENT_TRAIL_SECONDS,
     SHAPE_SYMBOLS,
-    compute_camera_transition,
-    draw_trail,
     format_global_id,
     is_confirmed_status,
     plain_status_label,
@@ -31,7 +31,7 @@ STATIC_DIR = Path(__file__).parent / "static"
 
 def create_app(store: LiveFocusStore | None = None) -> FastAPI:
     active_store: LiveFocusStore = store if store is not None else LiveFocusStore("outputs/live.db")
-    app = FastAPI(title="Smart Hallway — Live Focus Mode", version="0.2.0")
+    app = FastAPI(title="Smart Hallway — Live Focus Mode", version="0.3.0")
     app.state.store = active_store
 
     if STATIC_DIR.is_dir():
@@ -98,9 +98,10 @@ def create_app(store: LiveFocusStore | None = None) -> FastAPI:
     def get_trail(
         focus_id: int = Query(...),
         camera_id: str | None = Query(None),
+        full_trail: bool = Query(False),
     ):
         s: LiveFocusStore = app.state.store
-        return s.trail_snapshot(focus_id, active_camera=camera_id)
+        return s.trail_snapshot(focus_id, active_camera=camera_id, full_trail=full_trail)
 
     @app.get("/api/frame")
     def get_frame(
@@ -108,53 +109,32 @@ def create_app(store: LiveFocusStore | None = None) -> FastAPI:
         focus_id: int | None = Query(None),
         blur_method: Literal["blur", "grey", "both"] = Query("blur"),
         show_trail: bool = Query(True),
+        full_trail: bool = Query(False),
     ):
         s: LiveFocusStore = app.state.store
         pkt = s.get_live_frame(camera_id)
-        # Missing or stale (> stale_seconds) camera -> NO SIGNAL and NO image
         if pkt is None or not pkt.online or pkt.frame is None:
             return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
+        resolved_focus: int | None = None
         trail_pts: list[tuple[float, float, float]] = []
-        jump_note: str | None = None
         if focus_id is not None:
+            resolved_focus = s._resolve_canonical_id(focus_id, pkt.timestamp)
             if show_trail:
-                raw_trail = s.trail_for_camera(focus_id, camera_id, pkt.timestamp)
+                window = None if full_trail else DEFAULT_RECENT_TRAIL_SECONDS
+                raw_trail = s.trail_for_camera(
+                    resolved_focus, camera_id, pkt.timestamp, window_seconds=window
+                )
                 trail_pts = [(p["t"], p["x"], p["y"]) for p in raw_trail]
-            has_confirmed = any(
-                o.global_id is not None
-                and int(o.global_id) == int(focus_id)
-                and is_confirmed_status(o.status)
-                for o in pkt.observations
-            )
-            if has_confirmed:
-                past_obs = s._fetch_observations_up_to(pkt.timestamp, global_id=focus_id)
-                trans = compute_camera_transition(past_obs, focus_id, camera_id, pkt.timestamp)
-                if trans is not None:
-                    jump_note = trans["note"]
 
         rendered = render_live_focus_frame(
             pkt.frame,
             pkt.observations,
-            focus_global_id=focus_id,
+            focus_global_id=resolved_focus,
             trail_points=trail_pts,
             blur_method=blur_method,
             show_trail=show_trail,
-            jump_note=jump_note,
         )
-
-        # In overview mode, also draw past-only trails (<= pkt.timestamp) for IDs seen in this camera
-        if focus_id is None and show_trail:
-            past_cam = s._fetch_observations_up_to(pkt.timestamp, camera_id=camera_id)
-            seen_ids = sorted({o.global_id for o in past_cam if o.global_id is not None})
-            for gid in seen_ids:
-                pts = [
-                    (o.timestamp, (o.bbox[0] + o.bbox[2]) / 2.0, o.bbox[3])
-                    for o in past_cam
-                    if o.global_id == gid
-                ]
-                if len(pts) >= 2:
-                    draw_trail(rendered, pts, style_for_id(gid))
 
         ok, buf = cv2.imencode(".jpg", rendered, [cv2.IMWRITE_JPEG_QUALITY, 88])
         if not ok:
