@@ -8,6 +8,7 @@ from datetime import datetime
 from itertools import permutations
 import json
 import math
+import os
 from pathlib import Path
 import time
 
@@ -22,6 +23,7 @@ from .sources import Packet
 from .joint_events import JointEvents
 from .joint_ids import JointIDs
 from .live_clock import LiveClock, read_frame
+from .live_tracking import refuse_jumps, skip_frames
 from .synchronized_ids import SynchronizedIDs
 
 CAMERAS = tuple(f"camera_{i}" for i in range(1, 5))
@@ -228,6 +230,16 @@ class JointReplay(SynchronizedReplay):
     def __init__(self, cfg, **kwargs):
         cameras = [source.id for source in cfg.sources]
         super().__init__(cfg, JointIDs(permutations(cameras, 2), window=12), **kwargs)
+        self.last_frame = {}
+        for tracker in self.trackers.values():
+            refuse_jumps(tracker)
+
+    def process_batch(self, packets):
+        for packet in packets:
+            skipped = packet.sequence - self.last_frame.get(packet.camera_id, packet.sequence - 1) - 1
+            skip_frames(self.trackers[packet.camera_id], skipped)
+            self.last_frame[packet.camera_id] = packet.sequence
+        return super().process_batch(packets)
 
 
 def find_videos(folder: Path) -> list[Path]:
@@ -269,7 +281,7 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
     from deep_sort_realtime.deepsort_tracker import DeepSort
     import torch
 
-    torch.set_num_threads(min(4, torch.get_num_threads()))
+    torch.set_num_threads(max(1, (os.cpu_count() or 2) // 2))  # one per physical core
     title = "Four-camera CPU replay (Q to stop)"
     truth = GroundTruth(folder / "reports" / "ground_truth.csv", cameras)
     with ExitStack() as cleanup:
@@ -291,7 +303,9 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
         )
         if not Path(config.detector_weights).is_file():
             raise FileNotFoundError(config.detector_weights)
-        tracker_factory = lambda fps: DeepSort(embedder=None, max_age=max(1, round(fps)))
+        # A live run has no end, so each track keeps only its latest 100 crops.
+        tracker_factory = lambda fps: DeepSort(embedder=None, max_age=max(1, round(fps)),
+                                               nn_budget=100 if live else None)
         models = SharedModels(config)
         if matcher == "calibrated":
             runner = CalibratedReplay(config, load_homographies(calibration),

@@ -251,7 +251,7 @@ def test_live_run_fills_the_database_while_it_runs(tmp_path, monkeypatch):
 
     class DeepSort:
         def __init__(self, **options):
-            pass
+            self.tracker = SimpleNamespace(tracks=[], _match=None)
 
         def update_tracks(self, raw, embeds, others):
             return [Track() for _ in others]
