@@ -39,6 +39,7 @@ What a viewer can read during the run:
 | Table | Content |
 | --- | --- |
 | `observations` | One row per tracked box per processed moment. All cameras of one moment appear together. Saved rows are never changed. |
+| `live_frames` | The newest picture of each camera as a JPEG, with the boxes found in exactly that picture. Replaced at every moment and emptied when the run ends. |
 | `id_corrections` | One row each time an earlier ID turns out to be wrong. |
 | `meta` | `replay_epoch` (wall time of video time 0), `live_time` (video time of the newest saved moment, also when nobody is in view), `live_state` (`running` or `ended`). |
 

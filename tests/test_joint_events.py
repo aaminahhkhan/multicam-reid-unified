@@ -110,6 +110,26 @@ def test_conflict_doubts_the_whole_link_of_that_track_only(tmp_path):
     events.close()
 
 
+def test_live_picture_carries_its_own_boxes_and_is_cleared_at_the_end(tmp_path):
+    events = JointEvents(tmp_path / "joint.db", START)
+    seen = [("camera_1", [LocalObservation(n, BOX, .9) for n in (1, 2, 3)]), ("camera_2", [])]
+    assigned = {("camera_1", 1): {"global_id": 1, "reason": KNOWN, "trusted": True},
+                ("camera_1", 2): {"global_id": 2, "reason": KNOWN, "trusted": False, "doubted": True},
+                ("camera_1", 3): {"global_id": None, "reason": "awaiting_cross_view_evidence"}}
+    for frame in (0, 25):
+        pictures = {camera: np.full((240, 320, 3), frame * 4, np.uint8) for camera in ("camera_1", "camera_2")}
+        events.write(frame / 25, seen, assigned, {}, pictures)
+    rows = query(events.path, "SELECT camera_id, timestamp, jpeg, boxes FROM live_frames ORDER BY camera_id")
+    assert [row[:2] for row in rows] == [("camera_1", START + 1), ("camera_2", START + 1)]  # newest only
+    picture = cv2.imdecode(np.frombuffer(rows[0][2], np.uint8), cv2.IMREAD_COLOR)
+    assert picture.shape == (240, 320, 3) and abs(float(picture.mean()) - 100) < 2
+    assert [(b["local_id"], b["global_id"], b["status"], b["bbox"]) for b in json.loads(rows[0][3])] == [
+        (1, 1, "confirmed", list(BOX)), (2, 2, "uncertain", list(BOX)), (3, None, "pending", list(BOX))]
+    assert json.loads(rows[1][3]) == []
+    events.close()
+    assert query(events.path, "SELECT * FROM live_frames") == []
+
+
 def test_existing_file_is_never_overwritten(tmp_path):
     path = tmp_path / "joint.db"
     path.write_text("keep me")
@@ -250,11 +270,14 @@ def test_live_run_fills_the_database_while_it_runs(tmp_path, monkeypatch):
 
     worker = threading.Thread(target=run)
     worker.start()
-    sizes = []
+    sizes, pictures = [], {}
     while worker.is_alive():
         if path.exists():
             try:
                 rows = query(path, "SELECT timestamp FROM observations")
+                for when, jpeg, boxes in query(path, "SELECT timestamp, jpeg, boxes FROM live_frames"):
+                    assert when <= time.time()
+                    pictures[when] = jpeg, boxes
             except sqlite3.OperationalError:
                 rows = []  # tables are being created
             sizes.append(len(rows))
@@ -268,6 +291,12 @@ def test_live_run_fills_the_database_while_it_runs(tmp_path, monkeypatch):
     moments = [round((when - epoch) * 25) for when, in
                query(path, "SELECT DISTINCT timestamp FROM observations ORDER BY timestamp")]
     assert moments == [numbers[0] for _, numbers in shown[:len(moments)]]  # row time = frame shown
+    assert len(pictures) >= 5
+    for when, (jpeg, boxes) in pictures.items():  # each picture is the frame of its own time
+        picture = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+        assert abs(float(picture.mean()) / 3 - (when - epoch) * 25) < 1
+        assert [box["bbox"] for box in json.loads(boxes)] == [[40, 40, 100, 190]]
+    assert query(path, "SELECT * FROM live_frames") == []
     for wall, numbers in shown:
         assert numbers[0] == numbers[1]                 # both cameras at the same moment
         assert numbers[0] / 25 <= wall - epoch + .02    # never ahead of the clock

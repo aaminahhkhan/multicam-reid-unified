@@ -200,7 +200,8 @@ class SynchronizedReplay(DeepSortReplay):
                     for row in self.matcher.assign(rows, "osnet", partial=True)}
         if self.events is not None:
             self.events.write(packets[0].timestamp, [(p.camera_id, local) for p, _, local in observed],
-                              assigned, self.matcher.redirect)
+                              assigned, self.matcher.redirect,
+                              {p.camera_id: p.frame for p, _, _ in observed})
         results = []
         for packet, found, local in observed:
             labels = {}
