@@ -1,5 +1,6 @@
 import json
 from itertools import permutations
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -35,6 +36,9 @@ class FakeTrack:
 
 
 class FakeDeepSort:
+    def __init__(self):
+        self.tracker = SimpleNamespace(tracks=[], _match=None)
+
     def update_tracks(self, raw, embeds, others):
         assert len(raw) == len(embeds) == len(others)
         return [FakeTrack(index) for index in others]

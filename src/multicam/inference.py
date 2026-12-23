@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import io
 from pathlib import Path
 import logging
 
@@ -26,6 +27,40 @@ class LocalObservation:
     confidence: float
 
 
+def faster_on_cpu(model, size=(256, 128)):
+    """Run the same network through onnxruntime, about twice as fast on a CPU.
+
+    Returns None when onnxruntime or onnx is not installed, or when its output is not
+    the same as the original model's. The caller then keeps the original model.
+    """
+    import torch
+    try:
+        import onnx  # noqa: F401  (needed by the export below)
+        import onnxruntime
+        sample = torch.rand(2, 3, *size)
+        exported = io.BytesIO()
+        torch.onnx.export(model, sample, exported, input_names=["crops"], output_names=["features"],
+                          dynamic_axes={"crops": {0: "n"}, "features": {0: "n"}}, dynamo=False)
+        options = onnxruntime.SessionOptions()
+        options.intra_op_num_threads = torch.get_num_threads()
+        # Idle threads must not keep the cores busy while the detector runs.
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        session = onnxruntime.InferenceSession(exported.getvalue(), options,
+                                               providers=["CPUExecutionProvider"])
+
+        def run(batch):
+            return torch.from_numpy(session.run(None, {"crops": batch.numpy()})[0])
+
+        probe = torch.rand(3, 3, *size)
+        with torch.no_grad():
+            if not torch.allclose(run(probe), model(probe), atol=1e-3):
+                raise RuntimeError("outputs differ")
+        return run
+    except Exception as exc:
+        LOG.warning("Running ReID without the onnxruntime speedup (%s)", exc)
+        return None
+
+
 class SharedModels:
     def __init__(self, settings: Settings):
         # Load the heavy models ONCE, never one copy per camera.
@@ -45,6 +80,8 @@ class SharedModels:
             device=settings.reid_device,
             verbose=False,
         )
+        if settings.reid_device == "cpu":
+            self.reid.model = faster_on_cpu(self.reid.model) or self.reid.model
         self.cfg = settings
 
     def detect(self, frames: list[np.ndarray]) -> list[list[Detection]]:

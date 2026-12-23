@@ -354,7 +354,7 @@ class JointIDs(SynchronizedIDs):
             if key in self.bindings:
                 gid = self.resolve(self.bindings[key])
                 self.bindings[key] = gid
-                results[key]["global_id"] = gid
+                results[key].update(global_id=gid, doubted=self.doubts.get(key, 0) > 0)
                 if results[key]["reason"] == "awaiting_cross_view_evidence":
                     results[key]["reason"] = "existing_local_track"
         for camera, ids in per_camera.items():
