@@ -24,20 +24,40 @@ Add `--calibration` with a floor homography file to use the synchronized, floor-
 
 Use a calibration file only with the recordings it was measured for. Without `--calibration`, the replay uses the joint matcher for new scenes (see [NEW_SCENES.md](NEW_SCENES.md)); add `--matcher appearance` for the older appearance-only matcher. `diagnostics.json` records which matcher was used.
 
-## Save the IDs for the Focus Mode screen
+## Live IDs for the Focus Mode screen
 
-Add `--events-db` with a new file name to save the joint matcher's final IDs, then open that file in the UI. First install the extra packages once with `python -m pip install -e ".[four-camera]"`.
-
+`--events-db` writes the joint matcher's IDs to a new SQLite file **while the cameras run**. The recordings are treated as live cameras: all of them share one clock, they run at real speed, and when the computer is slower than the cameras it skips to the newest frame of every camera. No frame is read before its time, and no ID uses later frames. First install the extra packages once with `python -m pip install -e ".[four-camera]"`.
 
 ```powershell
-.\four_camera_test\run_cpu.cmd --no-preview --events-db outputs\events_joint.db
-$env:PYTHONPATH = "src"
-.venv\Scripts\python.exe -m multicam.ui --db outputs/events_joint.db --videos four_camera_test/videos
+.\four_camera_test\run_cpu.cmd --detector-size 480 --events-db outputs\events_live.db
 ```
 
-The file is written at the end of the run, so later ID merges also fix the earlier rows. Every tracked box in every frame is saved at its video time. An existing file is never overwritten.
+Use `--detector-size 480` for these small clips. On a 12-thread laptop CPU it handles about 5 moments per second instead of about 4, and the IDs are better (see below). Add `--live` instead of `--events-db` to run at real speed without saving IDs. An existing file is never overwritten.
 
-Some boxes have no ID on purpose. `pending` means the track had no ID yet. `uncertain` means the local tracker jumped to another person and the matcher noticed it later, so the rows since the last clear view of the first person are left without an ID instead of showing a wrong one.
+What a viewer can read during the run:
+
+| Table | Content |
+| --- | --- |
+| `observations` | One row per tracked box per processed moment. All cameras of one moment appear together. Saved rows are never changed. |
+| `id_corrections` | One row each time an earlier ID turns out to be wrong. |
+| `meta` | `replay_epoch` (wall time of video time 0), `live_time` (video time of the newest saved moment, also when nobody is in view), `live_state` (`running` or `ended`). |
+
+Every time in the tables is `replay_epoch` + video time. To follow the run, remember the last `id` and ask for `id > last`.
+
+`status` is `confirmed`, `pending` (no ID yet) or `uncertain`. An uncertain row can still have an ID: the box may have just moved to another person, so do not treat it as that person for blurring.
+
+`id_corrections.kind` is `merged` (`old_global_id` is the same person as `new_global_id`) or `unlinked` (rows of that `camera_id` and `local_id` from `since` until `timestamp` should not have had `old_global_id`). A live system can only notice this afterwards, so a wrong ID can be shown for a short time before the correction.
+
+Real-speed results on the room clips (47 hand-labelled points, two people, each label compared with the nearest processed moment, at most 3 frames away):
+
+| Run | Moments per second | Wrong merges | Splits | Right ID |
+| --- | ---: | ---: | ---: | ---: |
+| Size 480, run 1 | 5.1 | 0 | 0 | 87% |
+| Size 480, run 2 | 5.1 | 0 | 0 | 79% |
+| Size 480, run 3 | 4.8 | 0 | 1 | 77% |
+| Size 640, run 1 | 3.7 | 0 | 1 | 68% |
+
+Live runs differ a little each time because the skipped frames differ. A faster computer skips fewer frames.
 
 ## Other videos
 

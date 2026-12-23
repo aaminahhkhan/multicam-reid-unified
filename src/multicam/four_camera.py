@@ -21,6 +21,7 @@ from .runner import Runner
 from .sources import Packet
 from .joint_events import JointEvents
 from .joint_ids import JointIDs
+from .live_clock import LiveClock, read_frame
 from .synchronized_ids import SynchronizedIDs
 
 CAMERAS = tuple(f"camera_{i}" for i in range(1, 5))
@@ -197,14 +198,15 @@ class SynchronizedReplay(DeepSortReplay):
 
         assigned = {(row["camera"], row["local_id"]): row
                     for row in self.matcher.assign(rows, "osnet", partial=True)}
+        if self.events is not None:
+            self.events.write(packets[0].timestamp, [(p.camera_id, local) for p, _, local in observed],
+                              assigned, self.matcher.redirect)
         results = []
         for packet, found, local in observed:
             labels = {}
             for o in local:
                 gid = assigned[packet.camera_id, o.local_id]["global_id"]
                 labels[o.local_id] = "pending" if gid is None else f"G{gid:04d}"
-            if self.events is not None:
-                self.events.observe(packet, local, assigned)
             self.frames_for_preview[packet.camera_id] = self._annotate(packet, local, labels)
             results.append((packet, found, local, labels))
         return results
@@ -242,7 +244,7 @@ def find_videos(folder: Path) -> list[Path]:
 def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: float = 0,
            calibration: Path | None = None, videos: Path | None = None,
            matcher: str = "joint", detector_size: int = 640,
-           events_db: Path | None = None) -> Path:
+           events_db: Path | None = None, live: bool = False) -> Path:
     folder = root / "four_camera_test"
     if videos is None:
         files = [folder / "videos" / f"{cam}.mp4" for cam in CAMERAS]
@@ -259,7 +261,9 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
     if events_db is not None and matcher != "joint":
         raise ValueError("--events-db saves the joint matcher's IDs; "
                          "do not combine it with --calibration or --matcher appearance")
-    events = JointEvents(events_db, time.time()) if events_db is not None else None
+    if events_db is not None and events_db.exists():
+        raise ValueError(f"{events_db} already exists. Move it or choose another name.")
+    live = live or events_db is not None  # saved IDs always come from a live-paced run
 
     from deep_sort_realtime.deepsort_tracker import DeepSort
     import torch
@@ -293,7 +297,6 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
                                       models=models, tracker_factory=tracker_factory)
         elif matcher == "joint":
             runner = JointReplay(config, models=models, tracker_factory=tracker_factory)
-            runner.events = events
         else:
             runner = DeepSortReplay(config, models=models, tracker_factory=tracker_factory)
         if preview:
@@ -315,12 +318,24 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
         counts = {cam: Counter(frames=0, detections=0, empty_detection_frames=0, tracked_boxes=0)
                   for cam in cameras}
         tick, max_skew, late = 0, 0.0, 0
-        started = time.monotonic()
+        processed, written, panel = 0, 0, None
+        if live:
+            # Load everything first, so the first real frames are not missed.
+            blank = np.zeros((360, 640, 3), dtype=np.uint8)
+            models.detect([blank] * len(cameras))
+            models.embeddings([blank])
+        clock = LiveClock(rate)
+        started = clock.start
+        if events_db is not None:
+            runner.events = JointEvents(events_db, time.time() - (time.monotonic() - started) - start_seconds)
+            cleanup.callback(runner.events.close)
         writer = cv2.VideoWriter()
         cleanup.callback(writer.release)
         reason = "shortest recording ended"
         try:
             while True:
+                if live:
+                    tick = clock.next_tick(tick)
                 elapsed = tick / rate
                 timestamp = start_seconds + elapsed
                 if max_seconds is not None and elapsed >= max_seconds:
@@ -331,8 +346,8 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
                 for cam, capture in captures.items():
                     if next_indices[cam] == indices[cam]:
                         continue
-                    ok, frame = capture.read()
-                    if not ok:
+                    frame = read_frame(capture, indices[cam], next_indices[cam])
+                    if frame is None:
                         break
                     packets.append(Packet(cam, frame, timestamp, next_indices[cam], rates[cam]))
                 else:
@@ -344,8 +359,11 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
                         counter.update(frames=1, detections=len(detections),
                                        empty_detection_frames=int(not detections), tracked_boxes=len(tracks))
                         truth.observe(packet, detections, tracks, labels)
+                    # Skipped moments keep showing the previous picture in the saved video.
+                    for _ in range(tick - written if panel is not None else 0):
+                        writer.write(panel)
                     panel = np.hstack([runner.frames_for_preview[cam] for cam in cameras])
-                    if tick == 0:
+                    if not processed:
                         height, width = panel.shape[:2]
                         if not writer.open(str(output), cv2.VideoWriter_fourcc(*"mp4v"), rate, (width, height)):
                             raise RuntimeError(f"Cannot create {output}")
@@ -353,12 +371,13 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
                             cv2.resizeWindow(title, width, height)
                     writer.write(panel)
                     tick += 1
+                    processed, written = processed + 1, tick
                     if preview:
                         _, _, width, height = cv2.getWindowImageRect(title)
                         cv2.imshow(title, fit_preview(panel, width, height))
                         remaining = started + tick / rate - time.monotonic()
                         late += remaining < 0
-                        delay = max(1, math.ceil(remaining * 1000))
+                        delay = 1 if live else max(1, math.ceil(remaining * 1000))
                         if cv2.waitKey(delay) & 0xFF == ord("q") or cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
                             reason = "preview closed"
                             break
@@ -366,17 +385,18 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
                 break
         except KeyboardInterrupt:
             reason = "interrupted"
-        if not tick:
+        if not processed:
             raise ValueError("Could not decode a synchronized frame from all recordings")
-        if events is not None:
-            events.write(runner.matcher.resolve)
         report.write_text(json.dumps({
             "stop_reason": reason,
             "source_fps": rates,
             "source_start_seconds": start_seconds,
             "output_fps": rate,
-            "output_frames": tick,
-            "output_duration_seconds": tick / rate,
+            "output_frames": written,
+            "output_duration_seconds": written / rate,
+            "live": live,
+            "processed_moments": processed,
+            "processed_moments_per_second": processed / (time.monotonic() - started),
             "max_sample_skew_seconds": max_skew,
             "preview_deadline_misses": late if preview else None,
             "elapsed_processing_seconds": time.monotonic() - started,
@@ -388,7 +408,7 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
             "ground_truth": truth.summary(),
         }, indent=2) + "\n", encoding="utf-8")
     print(f"Video: {output}\nReport: {report}")
-    if events is not None:
+    if events_db is not None:
         print(f"Events: {events_db}")
     return output
 
@@ -410,8 +430,11 @@ def main():
                         help="Detector input size. Use 960 for 1280-wide or larger security "
                              "footage, where people are small (slower on CPU)")
     parser.add_argument("--events-db", type=Path,
-                        help="Save the joint matcher's final IDs to this new SQLite file "
-                             "for the Focus Mode UI, e.g. outputs/events_joint.db")
+                        help="Write the joint matcher's IDs to this new SQLite file while running, "
+                             "for the Focus Mode UI, e.g. outputs/events_joint.db (implies --live)")
+    parser.add_argument("--live", action="store_true",
+                        help="Treat the recordings as live cameras: run at real speed and skip to "
+                             "the newest frame of every camera when the computer is slower")
     args = parser.parse_args()
     if args.detector_size < 320 or args.detector_size % 32:
         parser.error("--detector-size must be a multiple of 32 and at least 320")
@@ -422,7 +445,7 @@ def main():
     try:
         replay(Path(__file__).resolve().parents[2], not args.no_preview, args.max_seconds,
                args.start_seconds, args.calibration, args.videos, args.matcher,
-               args.detector_size, args.events_db)
+               args.detector_size, args.events_db, args.live)
     except (ValueError, ImportError, OSError, RuntimeError, cv2.error) as exc:
         parser.exit(1, f"{exc}\n")
 
