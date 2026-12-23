@@ -1,0 +1,52 @@
+# Four-camera overlapping test configuration for generating outputs/events.db
+# Uses the pre-aligned recordings in four_camera_test/videos/.
+sources:
+  - {id: camera_1, kind: file, uri: four_camera_test/videos/camera_1.mp4, fps: 4}
+  - {id: camera_2, kind: file, uri: four_camera_test/videos/camera_2.mp4, fps: 4}
+  - {id: camera_3, kind: file, uri: four_camera_test/videos/camera_3.mp4, fps: 4}
+  - {id: camera_4, kind: file, uri: four_camera_test/videos/camera_4.mp4, fps: 4}
+
+transitions:
+  - {source: camera_1, destination: camera_2, min_seconds: 0, max_seconds: 60, overlap: true}
+  - {source: camera_2, destination: camera_1, min_seconds: 0, max_seconds: 60, overlap: true}
+  - {source: camera_1, destination: camera_3, min_seconds: 0, max_seconds: 60, overlap: true}
+  - {source: camera_3, destination: camera_1, min_seconds: 0, max_seconds: 60, overlap: true}
+  - {source: camera_1, destination: camera_4, min_seconds: 0, max_seconds: 60, overlap: true}
+  - {source: camera_4, destination: camera_1, min_seconds: 0, max_seconds: 60, overlap: true}
+  - {source: camera_2, destination: camera_3, min_seconds: 0, max_seconds: 60, overlap: true}
+  - {source: camera_3, destination: camera_2, min_seconds: 0, max_seconds: 60, overlap: true}
+  - {source: camera_2, destination: camera_4, min_seconds: 0, max_seconds: 60, overlap: true}
+  - {source: camera_4, destination: camera_2, min_seconds: 0, max_seconds: 60, overlap: true}
+  - {source: camera_3, destination: camera_4, min_seconds: 0, max_seconds: 60, overlap: true}
+  - {source: camera_4, destination: camera_3, min_seconds: 0, max_seconds: 60, overlap: true}
+
+detector_weights: models/yolo11n.pt
+detector_device: cpu
+batch_size: 4
+batch_wait_ms: 50
+detector_imgsz: 416
+detection_conf: 0.2
+
+reid_checkpoint: models/osnet_person_reid.pth
+reid_architecture: osnet_ain_x1_0
+reid_device: cpu
+reid_every_n_frames: 2
+reid_min_crop_height: 64
+reid_min_crop_width: 28
+min_confirm_samples: 3
+cross_camera_threshold: 0.75
+same_camera_threshold: 0.78
+ambiguity_margin: 0.08
+uncertainty_band: 0.05
+template_update_min_similarity: 0.70
+active_track_ttl_seconds: 3.0
+gallery_ttl_seconds: 7200
+max_templates: 8
+
+preview: false
+preview_tile_width: 400
+save_videos: false
+save_events: true
+event_min_interval_seconds: 0.25
+output_dir: outputs
+events_db: outputs/events.db

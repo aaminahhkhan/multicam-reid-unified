@@ -20,3 +20,5 @@ models/*
 .env
 *.egg-info/
 !successful_videos/*.mp4
+
+instruction
