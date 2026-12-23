@@ -160,10 +160,12 @@ class Runner:
         if self.models is None:
             self.models = SharedModels(self.cfg)
         if self.cfg.save_events:
-            self.history = EventLog(self.cfg.events_db)
+            self.history = EventLog(self.cfg.events_db, min_interval_seconds=self.cfg.event_min_interval_seconds)
         # A common replay epoch avoids drift from file decoding/open times.
         # Actual footage must still be pre-aligned to the same recorded event.
         replay_clock = ReplayClock.after(self.cfg.replay_start_delay_seconds)
+        if self.history is not None:
+            self.history.set_meta("replay_epoch", f"{replay_clock.wall_start:.6f}")
         threads = [threading.Thread(target=capture_source,
                                     args=(s, self.bus, self.stop, replay_clock),
                                     name=f"capture-{s.id}", daemon=True)

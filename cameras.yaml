@@ -25,7 +25,7 @@ sources:
 transitions: []
 
 # Detector file can be a local .pt or an Ultralytics-supported checkpoint name.
-detector_weights: yolo11n.pt
+detector_weights: models/yolo11n.pt
 detector_device: cpu   # change to '0' for NVIDIA CUDA GPU in Ultralytics
 batch_size: 8
 batch_wait_ms: 50
