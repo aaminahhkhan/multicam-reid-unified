@@ -24,21 +24,6 @@ Add `--calibration` with a floor homography file to use the synchronized, floor-
 
 Use a calibration file only with the recordings it was measured for. Without `--calibration`, the replay uses the joint matcher for new scenes (see [NEW_SCENES.md](NEW_SCENES.md)); add `--matcher appearance` for the older appearance-only matcher. `diagnostics.json` records which matcher was used.
 
-## Save the IDs for the Focus Mode screen
-
-Add `--events-db` with a new file name to save the joint matcher's final IDs, then open that file in the UI. First install the extra packages once with `python -m pip install -e ".[four-camera]"`.
-
-
-```powershell
-.\four_camera_test\run_cpu.cmd --no-preview --events-db outputs\events_joint.db
-$env:PYTHONPATH = "src"
-.venv\Scripts\python.exe -m multicam.ui --db outputs/events_joint.db --videos four_camera_test/videos
-```
-
-The file is written at the end of the run, so later ID merges also fix the earlier rows. Every tracked box in every frame is saved at its video time. An existing file is never overwritten.
-
-Some boxes have no ID on purpose. `pending` means the track had no ID yet. `uncertain` means the local tracker jumped to another person and the matcher noticed it later, so the rows since the last clear view of the first person are left without an ID instead of showing a wrong one.
-
 ## Other videos
 
 Add `--videos <folder>` to replay two to eight recordings named `camera_1.mp4`, `camera_2.mp4`, ... from any folder.

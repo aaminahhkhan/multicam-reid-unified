@@ -19,7 +19,6 @@ from .four_camera_metrics import GroundTruth
 from .inference import LocalObservation, SharedModels, reason_for_crop
 from .runner import Runner
 from .sources import Packet
-from .joint_events import JointEvents
 from .joint_ids import JointIDs
 from .synchronized_ids import SynchronizedIDs
 
@@ -146,7 +145,6 @@ class SynchronizedReplay(DeepSortReplay):
     def __init__(self, cfg, matcher, **kwargs):
         super().__init__(cfg, **kwargs)
         self.matcher = matcher
-        self.events = None  # optional JointEvents, set by replay()
 
     @property
     def global_ids_created(self):
@@ -195,16 +193,14 @@ class SynchronizedReplay(DeepSortReplay):
             observed.append((packet, found, local))
             offset += size
 
-        assigned = {(row["camera"], row["local_id"]): row
+        assigned = {(row["camera"], row["local_id"]): row["global_id"]
                     for row in self.matcher.assign(rows, "osnet", partial=True)}
         results = []
         for packet, found, local in observed:
             labels = {}
             for o in local:
-                gid = assigned[packet.camera_id, o.local_id]["global_id"]
+                gid = assigned.get((packet.camera_id, o.local_id))
                 labels[o.local_id] = "pending" if gid is None else f"G{gid:04d}"
-            if self.events is not None:
-                self.events.observe(packet, local, assigned)
             self.frames_for_preview[packet.camera_id] = self._annotate(packet, local, labels)
             results.append((packet, found, local, labels))
         return results
@@ -241,8 +237,7 @@ def find_videos(folder: Path) -> list[Path]:
 
 def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: float = 0,
            calibration: Path | None = None, videos: Path | None = None,
-           matcher: str = "joint", detector_size: int = 640,
-           events_db: Path | None = None) -> Path:
+           matcher: str = "joint", detector_size: int = 640) -> Path:
     folder = root / "four_camera_test"
     if videos is None:
         files = [folder / "videos" / f"{cam}.mp4" for cam in CAMERAS]
@@ -256,10 +251,6 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
     cameras = tuple(ALL_CAMERAS[:len(files)])
     if calibration is not None:
         matcher = "calibrated"
-    if events_db is not None and matcher != "joint":
-        raise ValueError("--events-db saves the joint matcher's IDs; "
-                         "do not combine it with --calibration or --matcher appearance")
-    events = JointEvents(events_db, time.time()) if events_db is not None else None
 
     from deep_sort_realtime.deepsort_tracker import DeepSort
     import torch
@@ -293,7 +284,6 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
                                       models=models, tracker_factory=tracker_factory)
         elif matcher == "joint":
             runner = JointReplay(config, models=models, tracker_factory=tracker_factory)
-            runner.events = events
         else:
             runner = DeepSortReplay(config, models=models, tracker_factory=tracker_factory)
         if preview:
@@ -368,8 +358,6 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
             reason = "interrupted"
         if not tick:
             raise ValueError("Could not decode a synchronized frame from all recordings")
-        if events is not None:
-            events.write(runner.matcher.resolve)
         report.write_text(json.dumps({
             "stop_reason": reason,
             "source_fps": rates,
@@ -388,8 +376,6 @@ def replay(root: Path, preview: bool, max_seconds: float | None, start_seconds: 
             "ground_truth": truth.summary(),
         }, indent=2) + "\n", encoding="utf-8")
     print(f"Video: {output}\nReport: {report}")
-    if events is not None:
-        print(f"Events: {events_db}")
     return output
 
 
@@ -409,9 +395,6 @@ def main():
     parser.add_argument("--detector-size", type=int, default=640,
                         help="Detector input size. Use 960 for 1280-wide or larger security "
                              "footage, where people are small (slower on CPU)")
-    parser.add_argument("--events-db", type=Path,
-                        help="Save the joint matcher's final IDs to this new SQLite file "
-                             "for the Focus Mode UI, e.g. outputs/events_joint.db")
     args = parser.parse_args()
     if args.detector_size < 320 or args.detector_size % 32:
         parser.error("--detector-size must be a multiple of 32 and at least 320")
@@ -422,7 +405,7 @@ def main():
     try:
         replay(Path(__file__).resolve().parents[2], not args.no_preview, args.max_seconds,
                args.start_seconds, args.calibration, args.videos, args.matcher,
-               args.detector_size, args.events_db)
+               args.detector_size)
     except (ValueError, ImportError, OSError, RuntimeError, cv2.error) as exc:
         parser.exit(1, f"{exc}\n")
 
