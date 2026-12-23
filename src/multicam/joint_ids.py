@@ -250,6 +250,7 @@ class JointIDs(SynchronizedIDs):
             elif not self.doubts[key]:
                 self.gallery[self.resolve(self.bindings[key])].append((key, vector))
                 self.history[key].append(vector)
+                results[key]["trusted"] = True
 
         # Joint, one-to-one evidence for every overlapping pair of cameras.
         cameras = sorted({key[0] for key in keys})
