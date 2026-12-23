@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from multicam import four_camera
-from multicam.focus_store import SqliteFocusStore
+from multicam.focus_store import LiveFocusStore
 from multicam.inference import Detection, LocalObservation
 from multicam.joint_events import JointEvents
 from multicam.joint_ids import JointIDs
@@ -53,8 +53,9 @@ def test_each_moment_is_readable_as_soon_as_it_is_written(tmp_path):
         meta = dict(query(path, "SELECT key, value FROM meta"))
         assert float(meta["live_time"]) == pytest.approx(frame / 25)
         assert float(meta["replay_epoch"]) == START and meta["live_state"] == "running"
-    store = SqliteFocusStore(path)  # the UI can open the file while it is being written
-    assert len(store.observations_at("camera_1", 4.4)) == 1
+    store = LiveFocusStore(path, now_fn=lambda: START + 4.8)  # the UI reads it while it is being written
+    assert [item["global_id"] for item in store.snapshot_state()["identities"]] == [1]
+    assert store.trail_snapshot(1)["last_seen"]["timestamp"] == pytest.approx(START + 4.76, abs=.01)
     events.close()
     assert dict(query(path, "SELECT key, value FROM meta"))["live_state"] == "ended"
 
@@ -79,6 +80,8 @@ def test_merge_is_added_and_old_rows_are_left_alone(tmp_path):
     assert [row[2] for row in query(events.path, ROWS)] == [2, 3, 2, 2, 2, 2]
     assert query(events.path, "SELECT timestamp, kind, old_global_id, new_global_id FROM id_corrections") == [
         (START + 1, "merged", 3, 2)]
+    store = LiveFocusStore(events.path, now_fn=lambda: START + 2)
+    assert store.trail_snapshot(3)["focus_id"] == 2  # the screen follows the joined ID
     events.close()
 
 

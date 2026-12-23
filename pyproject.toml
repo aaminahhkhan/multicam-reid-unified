@@ -21,6 +21,7 @@ dependencies = [
   "scipy>=1.11",
   "fastapi",
   "uvicorn",
+  "lap>=0.5.12",
 ]
 
 [project.optional-dependencies]

@@ -1,51 +1,210 @@
-"""Data adapter for the Focus Mode UI.
+"""Live-only WAL SQLite reader for the Smart Hallway Focus Mode UI.
 
-Reads sightings from the existing SQLite `EventLog` (`observations` table)
-and optional camera video files. Also includes a deterministic synthetic
-hallway demo mode (`DemoFocusStore`) so the UI, blur, trails and camera jump
-can be demonstrated and tested before real models or live feeds are attached.
+Reads:
+- `live_frames(camera_id TEXT PRIMARY KEY, timestamp REAL, jpeg BLOB, boxes TEXT)`
+- `observations(timestamp, camera_id, local_id, global_id, status, confidence, bbox)`
+- optional `id_corrections(id, timestamp, kind, camera_id, local_id, old_global_id, new_global_id, since)`
+
+Guarantees:
+- Never uses future rows (`timestamp <= cutoff_time`).
+- Incremental reads only (`rowid > last_seen_rowid` / `id > last_seen_corr_id`).
+- Bounded in-memory observation & correction windows so long runs stay fast.
+- Maps merged IDs and clears unlinked tracks strictly using corrections with
+  `timestamp <= cutoff_time`.
 """
 from __future__ import annotations
 
-import bisect
+from collections import deque
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import sqlite3
-from typing import Protocol
+import time
+from typing import Callable, Iterable
 
 import cv2
 import numpy as np
 
 from .focus_render import (
+    DEFAULT_MAX_HISTORY,
+    DEFAULT_OVERLAP_GRACE_SECONDS,
+    DEFAULT_RECENT_TRAIL_SECONDS,
     ObservationRecord,
     SHAPE_SYMBOLS,
     compute_camera_history,
     compute_camera_transition,
-    find_next_camera,
     foot_point,
     format_global_id,
+    is_confirmed_status,
     plain_status_label,
     style_for_id,
 )
 
-FRAME_W = 640
-FRAME_H = 360
+DEFAULT_STALE_SECONDS = 2.0
+DEFAULT_MAX_OBSERVATIONS = 2000
+DEFAULT_MAX_CORRECTIONS = 1000
 
 
-class FocusDataStore(Protocol):
-    source_name: str
-    is_demo: bool
+@dataclass(frozen=True)
+class LiveFramePacket:
+    """One camera's newest frame and its exact matching boxes from `live_frames`."""
+    camera_id: str
+    timestamp: float
+    age_seconds: float
+    online: bool
+    frame: np.ndarray | None
+    observations: list[ObservationRecord]
+    boxes_valid: bool = True
 
-    def list_cameras(self) -> list[str]: ...
-    def time_range(self) -> tuple[float, float]: ...
-    def list_identities(self) -> list[dict]: ...
-    def frame_at(self, camera_id: str, t: float) -> np.ndarray: ...
-    def observations_at(self, camera_id: str, t: float, tolerance: float = 0.25) -> list[ObservationRecord]: ...
-    def trail_for(self, global_id: int, t: float, window_seconds: float | None = None) -> dict[str, list[dict]]: ...
-    def transitions_for(self, global_id: int, current_camera: str | None, t: float) -> dict: ...
-    def all_observations(self) -> list[ObservationRecord]: ...
-    def camera_video_path(self, camera_id: str) -> Path | None: ...
-    def observations_series(self, camera_id: str) -> list[tuple[float, list[ObservationRecord]]]: ...
+
+@dataclass(frozen=True)
+class IdCorrection:
+    """One row from `id_corrections` (matching `joint_events.py` schema)."""
+    id: int
+    timestamp: float
+    kind: str  # "merged" | "unlinked"
+    camera_id: str | None
+    local_id: int | None
+    old_global_id: int
+    new_global_id: int | None
+    since: float | None
+
+
+def _parse_live_boxes_checked(
+    camera_id: str,
+    timestamp: float,
+    boxes_json: str | None,
+) -> tuple[list[ObservationRecord], bool]:
+    """Parse `boxes` JSON and report whether detection data was valid.
+
+    An empty JSON list `"[]"` is valid (0 people detected).
+    `None`, empty string, malformed JSON, non-list JSON, or invalid entries return
+    `boxes_valid=False` so focus mode blurs the whole frame strongly.
+    """
+    if boxes_json is None or not str(boxes_json).strip():
+        return [], False
+    try:
+        raw_boxes = json.loads(boxes_json)
+    except (TypeError, ValueError):
+        return [], False
+    if not isinstance(raw_boxes, list):
+        return [], False
+    parsed: list[ObservationRecord] = []
+    valid = True
+    for entry in raw_boxes:
+        if not isinstance(entry, dict):
+            valid = False
+            continue
+        bbox = entry.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+            valid = False
+            continue
+        try:
+            coords = tuple(float(v) for v in bbox[:4])
+        except (TypeError, ValueError):
+            valid = False
+            continue
+        gid = entry.get("global_id")
+        status = str(entry.get("status", "pending"))
+        conf = entry.get("confidence")
+        try:
+            conf_val = float(conf) if conf is not None else (0.95 if is_confirmed_status(status) else 0.0)
+        except (TypeError, ValueError):
+            conf_val = 0.0
+        parsed.append(ObservationRecord(
+            timestamp=float(timestamp),
+            camera_id=str(camera_id),
+            local_id=int(entry.get("local_id", 0)),
+            global_id=int(gid) if gid is not None else None,
+            bbox=coords,
+            status=status,
+            confidence=conf_val,
+        ))
+    return parsed, valid
+
+
+def _parse_live_boxes(camera_id: str, timestamp: float, boxes_json: str | None) -> list[ObservationRecord]:
+    parsed, _ = _parse_live_boxes_checked(camera_id, timestamp, boxes_json)
+    return parsed
+
+
+def _build_correction_state(
+    corrections: Iterable[IdCorrection],
+    cutoff_time: float,
+) -> tuple[dict[int, int], list[IdCorrection]]:
+    """Build merged-ID redirect map and unlinked intervals up to `cutoff_time`."""
+    raw_redirect: dict[int, int] = {}
+    unlinked: list[IdCorrection] = []
+    for corr in corrections:
+        if corr.timestamp > cutoff_time:
+            continue
+        if corr.kind == "merged" and corr.new_global_id is not None:
+            raw_redirect[int(corr.old_global_id)] = int(corr.new_global_id)
+        elif corr.kind == "unlinked":
+            unlinked.append(corr)
+
+    # Flatten redirect chains safely with cycle protection.
+    redirect: dict[int, int] = {}
+    for old_id in raw_redirect:
+        cur = old_id
+        seen = {cur}
+        while cur in raw_redirect and raw_redirect[cur] not in seen:
+            cur = raw_redirect[cur]
+            seen.add(cur)
+        redirect[old_id] = cur
+    return redirect, unlinked
+
+
+def resolve_global_id(
+    global_id: int | None,
+    camera_id: str,
+    local_id: int,
+    timestamp: float,
+    redirect: dict[int, int],
+    unlinked: list[IdCorrection],
+) -> int | None:
+    """Resolve an observation's global_id using merges & unlinks known up to cutoff."""
+    if global_id is None:
+        return None
+    gid = int(global_id)
+    for u in unlinked:
+        if u.camera_id != camera_id or u.local_id != local_id:
+            continue
+        if int(u.old_global_id) != gid:
+            continue
+        since = u.since if u.since is not None else float("-inf")
+        if since <= timestamp <= u.timestamp:
+            return None
+    return redirect.get(gid, gid)
+
+
+def _apply_corrections_to_obs(
+    obs_list: Iterable[ObservationRecord],
+    redirect: dict[int, int],
+    unlinked: list[IdCorrection],
+) -> list[ObservationRecord]:
+    if not redirect and not unlinked:
+        return list(obs_list)
+    resolved: list[ObservationRecord] = []
+    for obs in obs_list:
+        new_gid = resolve_global_id(
+            obs.global_id, obs.camera_id, obs.local_id, obs.timestamp, redirect, unlinked
+        )
+        if new_gid == obs.global_id:
+            resolved.append(obs)
+        else:
+            # An unlinked box loses its global_id and MUST NOT stay confirmed.
+            new_status = "uncertain" if new_gid is None else obs.status
+            resolved.append(ObservationRecord(
+                timestamp=obs.timestamp,
+                camera_id=obs.camera_id,
+                local_id=obs.local_id,
+                global_id=new_gid,
+                bbox=obs.bbox,
+                status=new_status,
+                confidence=obs.confidence,
+            ))
+    return resolved
 
 
 def _summary_for_ids(records: list[ObservationRecord]) -> list[dict]:
@@ -80,22 +239,17 @@ def _summary_for_ids(records: list[ObservationRecord]) -> list[dict]:
 def _build_trail_dict(
     records: list[ObservationRecord],
     global_id: int,
-    t: float,
-    window_seconds: float | None = None,
+    cutoff_time: float,
+    window_seconds: float | None = DEFAULT_RECENT_TRAIL_SECONDS,
 ) -> dict[str, list[dict]]:
-    """Build per-camera foot-point trails up to `t`.
-
-    When `window_seconds` is None (default), returns the full stored path so
-    trails never disappear as time advances or after the person leaves a camera.
-    """
-    cutoff = (t - window_seconds) if window_seconds is not None else None
+    cutoff_min = (cutoff_time - window_seconds) if window_seconds is not None else None
     trails: dict[str, list[dict]] = {}
     for rec in records:
         if rec.global_id is None or int(rec.global_id) != int(global_id):
             continue
-        if rec.timestamp > t:
+        if rec.timestamp > cutoff_time:
             continue
-        if cutoff is not None and rec.timestamp < cutoff:
+        if cutoff_min is not None and rec.timestamp < cutoff_min:
             continue
         fx, fy = foot_point(rec.bbox)
         trails.setdefault(rec.camera_id, []).append({
@@ -108,288 +262,402 @@ def _build_trail_dict(
     return trails
 
 
-class SqliteFocusStore:
-    """Reads recorded sightings from an `EventLog` SQLite DB and optional video files."""
+class LiveFocusStore:
+    """Read-only live WAL SQLite reader with incremental bounded buffering.
 
-    is_demo = False
+    Reads only NEW rows (`rowid > last_obs_rowid` / `id > last_corr_id`) into a
+    bounded in-memory window, never caches stale startup snapshots, and strictly
+    enforces `timestamp <= cutoff_time` on every observation and ID correction.
+    """
 
-    def __init__(self, db_path: str | Path, videos_dir: str | Path | None = None):
+    is_live = True
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        stale_seconds: float = DEFAULT_STALE_SECONDS,
+        max_observations: int = DEFAULT_MAX_OBSERVATIONS,
+        max_corrections: int = DEFAULT_MAX_CORRECTIONS,
+        overlap_grace_seconds: float = DEFAULT_OVERLAP_GRACE_SECONDS,
+        now_fn: Callable[[], float] = time.time,
+    ):
         self.db_path = Path(db_path)
-        if not self.db_path.is_file():
-            raise FileNotFoundError(f"Events database not found: {self.db_path}")
         self.source_name = f"SQLite: {self.db_path.name}"
-        self.videos_dir = Path(videos_dir) if videos_dir else None
-        self._video_paths: dict[str, Path] = {}
-        self._records: list[ObservationRecord] = []
-        self._by_camera: dict[str, list[ObservationRecord]] = {}
-        self._cam_times: dict[str, list[float]] = {}
-        self._load()
+        self.stale_seconds = max(0.1, float(stale_seconds))
+        self.max_observations = max(10, int(max_observations))
+        self.max_corrections = max(10, int(max_corrections))
+        self.overlap_grace_seconds = max(0.5, float(overlap_grace_seconds))
+        self.now_fn = now_fn
 
-    def _load(self) -> None:
-        replay_epoch: float | None = None
-        conn = sqlite3.connect(str(self.db_path))
+        self._last_obs_rowid: int = 0
+        self._last_corr_id: int = 0
+        self._observations: deque[ObservationRecord] = deque(maxlen=self.max_observations)
+        self._corrections: deque[IdCorrection] = deque(maxlen=self.max_corrections)
+        self._has_id_corrections_table: bool | None = None
+
+        # Telemetry for bounded-read verification
+        self.last_obs_rows_read: int = 0
+        self.last_corr_rows_read: int = 0
+
+    @property
+    def buffered_observations(self) -> int:
+        return len(self._observations)
+
+    def _connect(self) -> sqlite3.Connection | None:
+        if not self.db_path.is_file():
+            return None
+        conn = sqlite3.connect(str(self.db_path), timeout=2.0)
         try:
-            rows = conn.execute(
-                "SELECT timestamp, camera_id, local_id, global_id, status, confidence, bbox "
-                "FROM observations ORDER BY timestamp ASC"
+            conn.execute("PRAGMA query_only=ON")
+        except sqlite3.Error:
+            pass
+        return conn
+
+    def _reset_buffers(self) -> None:
+        self._last_obs_rowid = 0
+        self._last_corr_id = 0
+        self._observations.clear()
+        self._corrections.clear()
+        self._has_id_corrections_table = None
+
+    def _sync_incremental(self, conn: sqlite3.Connection) -> None:
+        """Read only rows added since the last poll into bounded memory."""
+        self.last_obs_rows_read = 0
+        self.last_corr_rows_read = 0
+
+        # Detect DB truncation/recreation (e.g. demo restarted and cleared tables).
+        try:
+            max_rowid_row = conn.execute("SELECT MAX(rowid) FROM observations").fetchone()
+            max_rowid = int(max_rowid_row[0]) if max_rowid_row and max_rowid_row[0] is not None else 0
+            if max_rowid < self._last_obs_rowid:
+                self._reset_buffers()
+
+            obs_rows = conn.execute(
+                "SELECT rowid, timestamp, camera_id, local_id, global_id, status, confidence, bbox "
+                "FROM observations WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
+                (self._last_obs_rowid, self.max_observations),
             ).fetchall()
-            try:
-                meta_row = conn.execute("SELECT value FROM meta WHERE key = 'replay_epoch'").fetchone()
-                if meta_row is not None:
-                    replay_epoch = float(meta_row[0])
-            except sqlite3.OperationalError:
-                replay_epoch = None
+            # If the backlog exceeds max_observations, jump forward to the newest window.
+            if max_rowid - self._last_obs_rowid > self.max_observations:
+                start_after = max_rowid - self.max_observations
+                obs_rows = conn.execute(
+                    "SELECT rowid, timestamp, camera_id, local_id, global_id, status, confidence, bbox "
+                    "FROM observations WHERE rowid > ? ORDER BY rowid ASC",
+                    (start_after,),
+                ).fetchall()
+
+            self.last_obs_rows_read = len(obs_rows)
+            for rowid, ts, cam, local_id, gid, status, conf, bbox_json in obs_rows:
+                self._last_obs_rowid = int(rowid)
+                try:
+                    box = tuple(float(v) for v in json.loads(bbox_json)[:4])
+                except (TypeError, ValueError):
+                    continue
+                self._observations.append(ObservationRecord(
+                    timestamp=float(ts),
+                    camera_id=str(cam),
+                    local_id=int(local_id),
+                    global_id=int(gid) if gid is not None else None,
+                    bbox=box,
+                    status=str(status),
+                    confidence=float(conf),
+                ))
+        except sqlite3.OperationalError:
+            pass
+
+        # Incrementally read `id_corrections` if the table exists.
+        try:
+            if self._has_id_corrections_table is None:
+                tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='id_corrections'"
+                ).fetchone()
+                self._has_id_corrections_table = tbl is not None
+            if self._has_id_corrections_table:
+                max_cid_row = conn.execute("SELECT MAX(id) FROM id_corrections").fetchone()
+                max_cid = int(max_cid_row[0]) if max_cid_row and max_cid_row[0] is not None else 0
+                if max_cid < self._last_corr_id:
+                    self._last_corr_id = 0
+                    self._corrections.clear()
+                corr_rows = conn.execute(
+                    "SELECT id, timestamp, kind, camera_id, local_id, old_global_id, new_global_id, since "
+                    "FROM id_corrections WHERE id > ? ORDER BY id ASC",
+                    (self._last_corr_id,),
+                ).fetchall()
+                self.last_corr_rows_read = len(corr_rows)
+                for cid, ts, kind, cam, local_id, old_gid, new_gid, since in corr_rows:
+                    self._last_corr_id = int(cid)
+                    self._corrections.append(IdCorrection(
+                        id=int(cid),
+                        timestamp=float(ts),
+                        kind=str(kind),
+                        camera_id=str(cam) if cam is not None else None,
+                        local_id=int(local_id) if local_id is not None else None,
+                        old_global_id=int(old_gid),
+                        new_global_id=int(new_gid) if new_gid is not None else None,
+                        since=float(since) if since is not None else None,
+                    ))
+        except sqlite3.OperationalError:
+            self._has_id_corrections_table = False
+
+    def _fetch_live_rows(self, conn: sqlite3.Connection) -> list[tuple[str, float, bytes | None, str | None]]:
+        try:
+            return conn.execute(
+                "SELECT camera_id, timestamp, jpeg, boxes FROM live_frames ORDER BY camera_id ASC"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+
+    def _resolve_canonical_id(self, focus_id: int, cutoff_time: float) -> int:
+        redirect, _ = _build_correction_state(self._corrections, cutoff_time)
+        return redirect.get(int(focus_id), int(focus_id))
+
+    def _observations_up_to(
+        self,
+        cutoff_time: float,
+        *,
+        camera_id: str | None = None,
+        global_id: int | None = None,
+    ) -> list[ObservationRecord]:
+        redirect, unlinked = _build_correction_state(self._corrections, cutoff_time)
+        target = redirect.get(int(global_id), int(global_id)) if global_id is not None else None
+        raw = [
+            obs for obs in self._observations
+            if obs.timestamp <= cutoff_time and (camera_id is None or obs.camera_id == camera_id)
+        ]
+        resolved = _apply_corrections_to_obs(raw, redirect, unlinked)
+        if target is not None:
+            return [o for o in resolved if o.global_id == target]
+        return resolved
+
+    def list_cameras(self) -> list[str]:
+        conn = self._connect()
+        if conn is None:
+            return []
+        try:
+            return [str(r[0]) for r in self._fetch_live_rows(conn)]
         finally:
             conn.close()
 
-        for ts, cam, local_id, gid, status, conf, bbox_json in rows:
-            box = tuple(float(v) for v in json.loads(bbox_json)[:4])
-            rec = ObservationRecord(
-                timestamp=float(ts),
-                camera_id=str(cam),
-                local_id=int(local_id),
-                global_id=int(gid) if gid is not None else None,
-                bbox=box,
-                status=str(status),
-                confidence=float(conf),
-            )
-            self._records.append(rec)
-            self._by_camera.setdefault(rec.camera_id, []).append(rec)
-
-        if self._records:
-            t0 = self._records[0].timestamp
-            # Prefer exact ReplayClock wall_start saved in meta table so detections
-            # align to video frame 0 instead of shifting the first person back to 0.0 s.
-            if replay_epoch is not None:
-                offset = replay_epoch
-            elif t0 > 1_000_000_000:
-                offset = t0
-            else:
-                offset = 0.0
-            if offset:
-                self._records = [
-                    ObservationRecord(max(0.0, r.timestamp - offset), r.camera_id, r.local_id, r.global_id, r.bbox, r.status, r.confidence)
-                    for r in self._records
-                ]
-                self._by_camera = {}
-                for r in self._records:
-                    self._by_camera.setdefault(r.camera_id, []).append(r)
-
-        for cam, recs in self._by_camera.items():
-            recs.sort(key=lambda r: r.timestamp)
-            self._cam_times[cam] = [r.timestamp for r in recs]
-
-        if self.videos_dir and self.videos_dir.is_dir():
-            for cam in self.list_cameras():
-                for ext in (".mp4", ".avi", ".mov", ".mkv"):
-                    cand = self.videos_dir / f"{cam}{ext}"
-                    if cand.is_file():
-                        self._video_paths[cam] = cand
-                        break
-                    cand2 = self.videos_dir / f"camera_{cam}{ext}"
-                    if cand2.is_file():
-                        self._video_paths[cam] = cand2
-                        break
-
-    def list_cameras(self) -> list[str]:
-        return sorted(self._by_camera.keys())
-
-    def time_range(self) -> tuple[float, float]:
-        if not self._records:
-            return (0.0, 0.0)
-        return (0.0, round(self._records[-1].timestamp, 2))
-
-    def list_identities(self) -> list[dict]:
-        return _summary_for_ids(self._records)
-
-    def camera_video_path(self, camera_id: str) -> Path | None:
-        return self._video_paths.get(camera_id)
-
-    def frame_at(self, camera_id: str, t: float) -> np.ndarray:
-        vp = self._video_paths.get(camera_id)
-        if vp is not None:
-            cap = cv2.VideoCapture(str(vp))
+    def get_live_frame(self, camera_id: str) -> LiveFramePacket | None:
+        conn = self._connect()
+        if conn is None:
+            return None
+        try:
+            self._sync_incremental(conn)
             try:
-                if cap.isOpened():
-                    cap.set(cv2.CAP_PROP_POS_MSEC, max(0.0, t) * 1000.0)
-                    ok, frame = cap.read()
-                    if ok and frame is not None:
-                        return frame
-            finally:
-                cap.release()
-        # Clean neutral background when no video file is attached
-        canvas = np.full((FRAME_H, FRAME_W, 3), 34, dtype=np.uint8)
-        cv2.putText(canvas, f"{camera_id} (no video attached)", (20, FRAME_H // 2),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.65, (160, 165, 175), 1, cv2.LINE_AA)
-        return canvas
+                row = conn.execute(
+                    "SELECT camera_id, timestamp, jpeg, boxes FROM live_frames WHERE camera_id = ?",
+                    (str(camera_id),),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                return None
+        finally:
+            conn.close()
 
-    def observations_at(self, camera_id: str, t: float, tolerance: float = 0.25) -> list[ObservationRecord]:
-        recs = self._by_camera.get(camera_id, [])
-        times = self._cam_times.get(camera_id, [])
-        if not recs:
-            return []
-        lo = bisect.bisect_left(times, t - tolerance)
-        hi = bisect.bisect_right(times, t + tolerance)
-        # Keep the latest sighting per local_id within the tolerance window
-        latest: dict[int, ObservationRecord] = {}
-        for rec in recs[lo:hi]:
-            prev = latest.get(rec.local_id)
-            if prev is None or abs(rec.timestamp - t) <= abs(prev.timestamp - t):
-                latest[rec.local_id] = rec
-        return list(latest.values())
-
-    def trail_for(self, global_id: int, t: float, window_seconds: float | None = None) -> dict[str, list[dict]]:
-        return _build_trail_dict(self._records, global_id, t, window_seconds)
-
-    def transitions_for(self, global_id: int, current_camera: str | None, t: float) -> dict:
-        cams = self.list_cameras()
-        cam = current_camera or (cams[0] if cams else "")
-        history, last_seen = compute_camera_history(self._records, global_id, t)
-        return {
-            "came_from": compute_camera_transition(self._records, global_id, cam, t) if cam else None,
-            "next_camera": find_next_camera(self._records, global_id, cam, t) if cam else None,
-            "camera_history": history,
-            "last_seen": last_seen,
-        }
-
-    def all_observations(self) -> list[ObservationRecord]:
-        return list(self._records)
-
-    def observations_series(self, camera_id: str) -> list[tuple[float, list[ObservationRecord]]]:
-        grouped: dict[float, list[ObservationRecord]] = {}
-        for rec in self._by_camera.get(camera_id, []):
-            grouped.setdefault(round(rec.timestamp, 2), []).append(rec)
-        return sorted(grouped.items(), key=lambda item: item[0])
-
-
-class DemoFocusStore:
-    """Deterministic 4-camera synthetic hallway demo for UI walkthroughs and testing."""
-
-    is_demo = True
-    source_name = "Synthetic Demo (4 Hallway Cameras)"
-
-    def __init__(self, duration: float = 24.0, step: float = 0.5):
-        self.duration = float(duration)
-        self.step = float(step)
-        self.cameras = ["camera_1", "camera_2", "camera_3", "camera_4"]
-        self._records: list[ObservationRecord] = []
-        self._by_camera: dict[str, list[ObservationRecord]] = {c: [] for c in self.cameras}
-        self._build_demo_tracks()
-
-    def _add(self, t: float, cam: str, local_id: int, gid: int, x: float, y: float, w: float = 54, h: float = 135,
-             status: str = "confirmed", conf: float = 0.94) -> None:
-        rec = ObservationRecord(
-            timestamp=round(t, 2),
-            camera_id=cam,
-            local_id=local_id,
-            global_id=gid,
-            bbox=(round(x, 1), round(y, 1), round(x + w, 1), round(y + h, 1)),
-            status=status,
-            confidence=conf,
+        if row is None:
+            return None
+        cam, ts, jpeg_bytes, boxes_json = row
+        ts_val = float(ts)
+        now = float(self.now_fn())
+        age = max(0.0, now - ts_val)
+        if age > self.stale_seconds or not jpeg_bytes:
+            return LiveFramePacket(
+                camera_id=str(cam),
+                timestamp=ts_val,
+                age_seconds=round(age, 2),
+                online=False,
+                frame=None,
+                observations=[],
+            )
+        arr = np.frombuffer(bytes(jpeg_bytes), dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame is None:
+            return LiveFramePacket(
+                camera_id=str(cam),
+                timestamp=ts_val,
+                age_seconds=round(age, 2),
+                online=False,
+                frame=None,
+                observations=[],
+            )
+        raw_obs, boxes_valid = _parse_live_boxes_checked(str(cam), ts_val, boxes_json)
+        redirect, unlinked = _build_correction_state(self._corrections, ts_val)
+        obs = _apply_corrections_to_obs(raw_obs, redirect, unlinked)
+        return LiveFramePacket(
+            camera_id=str(cam),
+            timestamp=ts_val,
+            age_seconds=round(age, 2),
+            online=True,
+            frame=frame,
+            observations=obs,
+            boxes_valid=boxes_valid,
         )
-        self._records.append(rec)
-        self._by_camera[cam].append(rec)
 
-    def _build_demo_tracks(self) -> None:
-        t = 0.0
-        while t <= self.duration + 1e-6:
-            # G0001 walks: camera_1 (0-6s) -> blind gap (6-8s) -> camera_2 (8-14s) -> camera_3 (15-24s)
-            if 0.0 <= t <= 6.0:
-                p = t / 6.0
-                self._add(t, "camera_1", 1, 1, 60 + 420 * p, 145 + 12 * np.sin(p * 3.14), conf=0.95)
-            elif 8.0 <= t <= 14.0:
-                p = (t - 8.0) / 6.0
-                self._add(t, "camera_2", 3, 1, 500 - 410 * p, 150, conf=0.91)
-            elif 15.0 <= t <= 24.0:
-                p = (t - 15.0) / 9.0
-                self._add(t, "camera_3", 5, 1, 80 + 430 * p, 148, conf=0.88)
+    def snapshot_state(self) -> dict:
+        now = float(self.now_fn())
+        conn = self._connect()
+        rows: list[tuple[str, float, bytes | None, str | None]] = []
+        if conn is not None:
+            try:
+                self._sync_incremental(conn)
+                rows = self._fetch_live_rows(conn)
+            finally:
+                conn.close()
 
-            # G0002 walks through camera_1 & camera_2 (bystander to verify blur)
-            if 0.0 <= t <= 12.0:
-                p = t / 12.0
-                self._add(t, "camera_1", 2, 2, 520 - 380 * p, 158, conf=0.92)
-            if 6.0 <= t <= 20.0:
-                p = (t - 6.0) / 14.0
-                self._add(t, "camera_2", 4, 2, 90 + 420 * p, 155, conf=0.72, status="uncertain")
+        cameras: list[dict] = []
+        fresh_ts_by_cam: dict[str, float] = {}
+        live_obs: list[ObservationRecord] = []
+        for cam, ts, _jpeg, boxes_json in rows:
+            cam_s = str(cam)
+            ts_val = float(ts)
+            age = max(0.0, now - ts_val)
+            online = age <= self.stale_seconds
+            if online:
+                fresh_ts_by_cam[cam_s] = ts_val
+                raw_boxes = _parse_live_boxes(cam_s, ts_val, boxes_json)
+                redirect, unlinked = _build_correction_state(self._corrections, ts_val)
+                live_obs.extend(_apply_corrections_to_obs(raw_boxes, redirect, unlinked))
+            cameras.append({
+                "camera_id": cam_s,
+                "timestamp": ts_val,
+                "age_seconds": round(age, 2),
+                "online": online,
+            })
 
-            # G0003 walks in camera_3 and camera_4
-            if 10.0 <= t <= 24.0:
-                p = (t - 10.0) / 14.0
-                self._add(t, "camera_3", 6, 3, 500 - 360 * p, 160, conf=0.93)
-            if 0.0 <= t <= 18.0:
-                p = t / 18.0
-                self._add(t, "camera_4", 7, 3, 110 + 360 * p, 152, conf=0.90)
+        if fresh_ts_by_cam:
+            cutoff = max(fresh_ts_by_cam.values())
+            hist_obs = self._observations_up_to(cutoff)
+            filtered = [
+                r for r in hist_obs
+                if r.camera_id in fresh_ts_by_cam and r.timestamp <= fresh_ts_by_cam[r.camera_id]
+            ]
+            filtered.extend(live_obs)
+            identities = _summary_for_ids(filtered)
+            # Tag each identity with canonical in-view count for the clean top bar
+            in_view_ids = {
+                r.global_id for r in live_obs
+                if r.global_id is not None and is_confirmed_status(r.status)
+            }
+            for item in identities:
+                item["in_view"] = item["global_id"] in in_view_ids
+            redirect, _ = _build_correction_state(self._corrections, cutoff)
+        else:
+            cutoff = now
+            identities = _summary_for_ids(self._observations_up_to(now))
+            for item in identities:
+                item["in_view"] = False
+            redirect, _ = _build_correction_state(self._corrections, now)
 
-            t += self.step
-
-    def list_cameras(self) -> list[str]:
-        return list(self.cameras)
-
-    def time_range(self) -> tuple[float, float]:
-        return (0.0, self.duration)
-
-    def list_identities(self) -> list[dict]:
-        return _summary_for_ids(self._records)
-
-    def camera_video_path(self, camera_id: str) -> Path | None:
-        return None
-
-    def frame_at(self, camera_id: str, t: float) -> np.ndarray:
-        """Render a clean synthetic hallway backdrop with simple person silhouettes."""
-        canvas = np.full((FRAME_H, FRAME_W, 3), (42, 46, 54), dtype=np.uint8)
-        # Floor perspective lines
-        cv2.rectangle(canvas, (0, 210), (FRAME_W, FRAME_H), (62, 66, 74), cv2.FILLED)
-        cv2.line(canvas, (0, 210), (FRAME_W, 210), (95, 102, 114), 2)
-        for gx in range(0, FRAME_W + 1, 80):
-            cv2.line(canvas, (gx, 210), (gx, FRAME_H), (76, 82, 92), 1)
-        # Doorway cue unique per camera
-        door_x = 80 + (self.cameras.index(camera_id) * 120) % 420 if camera_id in self.cameras else 120
-        cv2.rectangle(canvas, (door_x, 95), (door_x + 76, 210), (54, 58, 68), cv2.FILLED)
-        cv2.rectangle(canvas, (door_x, 95), (door_x + 76, 210), (110, 118, 130), 2)
-
-        # Draw each person as a clean silhouette inside their bbox so blur is unmistakably visible
-        for obs in self.observations_at(camera_id, t):
-            x1, y1, x2, y2 = (int(round(v)) for v in obs.bbox)
-            cx = (x1 + x2) // 2
-            style = style_for_id(obs.global_id)
-            jacket_color = tuple(max(40, int(c * 0.78)) for c in style.bgr)
-            # Head
-            cv2.circle(canvas, (cx, y1 + 18), 14, (205, 185, 165), cv2.FILLED, cv2.LINE_AA)
-            # Torso (jacket)
-            cv2.rectangle(canvas, (x1 + 6, y1 + 36), (x2 - 6, y1 + 88), jacket_color, cv2.FILLED)
-            # Legs
-            cv2.rectangle(canvas, (x1 + 10, y1 + 88), (cx - 2, y2 - 4), (45, 50, 62), cv2.FILLED)
-            cv2.rectangle(canvas, (cx + 2, y1 + 88), (x2 - 10, y2 - 4), (45, 50, 62), cv2.FILLED)
-        return canvas
-
-    def observations_at(self, camera_id: str, t: float, tolerance: float = 0.35) -> list[ObservationRecord]:
-        recs = self._by_camera.get(camera_id, [])
-        latest: dict[int, ObservationRecord] = {}
-        for rec in recs:
-            if abs(rec.timestamp - t) <= tolerance:
-                prev = latest.get(rec.local_id)
-                if prev is None or abs(rec.timestamp - t) < abs(prev.timestamp - t):
-                    latest[rec.local_id] = rec
-        return list(latest.values())
-
-    def trail_for(self, global_id: int, t: float, window_seconds: float | None = None) -> dict[str, list[dict]]:
-        return _build_trail_dict(self._records, global_id, t, window_seconds)
-
-    def transitions_for(self, global_id: int, current_camera: str | None, t: float) -> dict:
-        cam = current_camera or self.cameras[0]
-        history, last_seen = compute_camera_history(self._records, global_id, t)
         return {
-            "came_from": compute_camera_transition(self._records, global_id, cam, t),
-            "next_camera": find_next_camera(self._records, global_id, cam, t),
+            "source_name": self.source_name,
+            "is_live": True,
+            "stale_seconds": self.stale_seconds,
+            "server_time": now,
+            "cameras": cameras,
+            "identities": identities,
+            "redirects": {str(k): v for k, v in redirect.items()},
+        }
+
+    def trail_for_camera(
+        self,
+        global_id: int,
+        camera_id: str,
+        cutoff_time: float,
+        window_seconds: float | None = DEFAULT_RECENT_TRAIL_SECONDS,
+    ) -> list[dict]:
+        obs = self._observations_up_to(cutoff_time, camera_id=camera_id, global_id=global_id)
+        canonical = self._resolve_canonical_id(global_id, cutoff_time)
+        return _build_trail_dict(obs, canonical, cutoff_time, window_seconds).get(camera_id, [])
+
+    def trail_snapshot(
+        self,
+        focus_id: int,
+        active_camera: str | None = None,
+        *,
+        full_trail: bool = False,
+        max_history: int = DEFAULT_MAX_HISTORY,
+    ) -> dict:
+        now = float(self.now_fn())
+        conn = self._connect()
+        rows: list[tuple[str, float, bytes | None, str | None]] = []
+        if conn is not None:
+            try:
+                self._sync_incremental(conn)
+                rows = self._fetch_live_rows(conn)
+            finally:
+                conn.close()
+
+        fresh_ts_by_cam: dict[str, float] = {}
+        for cam, ts, _jpeg, _boxes_json in rows:
+            ts_val = float(ts)
+            if max(0.0, now - ts_val) <= self.stale_seconds:
+                fresh_ts_by_cam[str(cam)] = ts_val
+
+        max_cutoff = max(fresh_ts_by_cam.values()) if fresh_ts_by_cam else now
+        canonical_id = self._resolve_canonical_id(focus_id, max_cutoff)
+
+        visible_in: list[str] = []
+        for cam, ts, _jpeg, boxes_json in rows:
+            cam_s = str(cam)
+            if cam_s not in fresh_ts_by_cam:
+                continue
+            ts_val = float(ts)
+            redirect, unlinked = _build_correction_state(self._corrections, ts_val)
+            boxes = _apply_corrections_to_obs(
+                _parse_live_boxes(cam_s, ts_val, boxes_json), redirect, unlinked
+            )
+            cam_canonical = redirect.get(int(focus_id), int(focus_id))
+            if any(
+                o.global_id is not None
+                and int(o.global_id) == cam_canonical
+                and is_confirmed_status(o.status)
+                for o in boxes
+            ):
+                visible_in.append(cam_s)
+
+        raw_obs = self._observations_up_to(max_cutoff, global_id=canonical_id)
+        if fresh_ts_by_cam:
+            obs = [
+                r for r in raw_obs
+                if (r.camera_id in fresh_ts_by_cam and r.timestamp <= fresh_ts_by_cam[r.camera_id])
+                or (r.camera_id not in fresh_ts_by_cam and r.timestamp <= max_cutoff)
+            ]
+        else:
+            obs = raw_obs
+
+        window = None if full_trail else DEFAULT_RECENT_TRAIL_SECONDS
+        trails = _build_trail_dict(obs, canonical_id, max_cutoff, window)
+        current_cam = active_camera if active_camera in fresh_ts_by_cam else (visible_in[0] if visible_in else None)
+        came_from = (
+            compute_camera_transition(
+                obs,
+                canonical_id,
+                current_cam,
+                fresh_ts_by_cam.get(current_cam, max_cutoff),
+                overlap_grace_seconds=self.overlap_grace_seconds,
+            )
+            if current_cam else None
+        )
+        history, last_seen = compute_camera_history(
+            obs,
+            canonical_id,
+            max_cutoff,
+            gap_seconds=self.overlap_grace_seconds,
+            max_entries=max_history,
+        )
+        style = style_for_id(canonical_id)
+        return {
+            "requested_id": int(focus_id),
+            "focus_id": canonical_id,
+            "label": format_global_id(canonical_id),
+            "color_name": style.name,
+            "hex_color": style.hex_color,
+            "shape": style.shape,
+            "shape_symbol": SHAPE_SYMBOLS.get(style.shape, "●"),
+            "visible_in": visible_in,
+            "trails": trails,
+            "came_from": came_from,
             "camera_history": history,
             "last_seen": last_seen,
         }
-
-    def all_observations(self) -> list[ObservationRecord]:
-        return list(self._records)
-
-    def observations_series(self, camera_id: str) -> list[tuple[float, list[ObservationRecord]]]:
-        grouped: dict[float, list[ObservationRecord]] = {}
-        for rec in self._by_camera.get(camera_id, []):
-            grouped.setdefault(rec.timestamp, []).append(rec)
-        return sorted(grouped.items(), key=lambda item: item[0])
