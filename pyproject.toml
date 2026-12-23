@@ -19,13 +19,11 @@ dependencies = [
   "tensorboard>=2.16,<3",
   "gdown>=5",
   "scipy>=1.11",
-  "fastapi",
-  "uvicorn",
 ]
 
 [project.optional-dependencies]
 room-replay = ["deep-sort-realtime==1.3.2"]
-test = ["pytest>=8,<10", "httpx"]
+test = ["pytest>=8,<10"]
 four-camera = ["deep-sort-realtime==1.3.2"]
 
 [project.scripts]

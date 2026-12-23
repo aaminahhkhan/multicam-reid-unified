@@ -7,9 +7,8 @@ import sqlite3
 
 
 class EventLog:
-    def __init__(self, path: str, min_interval_seconds: float = 2.0):
+    def __init__(self, path: str):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.min_interval_seconds = max(0.0, float(min_interval_seconds))
         self.db = sqlite3.connect(path)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("""
@@ -25,28 +24,15 @@ class EventLog:
         )""")
         self.db.execute("CREATE INDEX IF NOT EXISTS ix_person_time ON observations(global_id, timestamp)")
         self.db.execute("CREATE INDEX IF NOT EXISTS ix_camera_time ON observations(camera_id, timestamp)")
-        self.db.execute("""
-        CREATE TABLE IF NOT EXISTS meta (
-          key TEXT PRIMARY KEY,
-          value TEXT NOT NULL
-        )""")
         self.db.commit()
         self.last_emit: dict[tuple[str, int], tuple[int | None, float]] = {}
-
-    def set_meta(self, key: str, value: str) -> None:
-        self.db.execute(
-            "INSERT INTO meta(key, value) VALUES(?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (str(key), str(value)),
-        )
-        self.db.commit()
 
     def record(self, timestamp: float, camera_id: str, local_id: int,
                gid: int | None, status: str, confidence: float,
                bbox: tuple[float, ...]) -> None:
         key = (camera_id, local_id)
         previous = self.last_emit.get(key)
-        if previous is not None and previous[0] == gid and timestamp - previous[1] < self.min_interval_seconds:
+        if previous is not None and previous[0] == gid and timestamp - previous[1] < 2.0:
             return
         self.last_emit[key] = (gid, timestamp)
         self.db.execute(

@@ -63,7 +63,6 @@ class Settings:
     gallery_ttl_seconds: float = 7200.0
     save_events: bool = True
     events_db: str = "outputs/events.db"
-    event_min_interval_seconds: float = 2.0
     output_dir: str = "outputs"
     save_videos: bool = False
     preview: bool = True
