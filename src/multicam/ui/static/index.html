@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Smart Hallway — Surveillance Control Room</title>
+  <title>Smart Hallway — Live Control Room</title>
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
@@ -12,9 +12,10 @@
   <div class="console-shell">
     <header class="topbar" role="banner">
       <div class="topbar-brand">
-        <span class="brand-dot" aria-hidden="true"></span>
+        <span class="brand-dot is-live" aria-hidden="true"></span>
         <h1>SMART HALLWAY</h1>
-        <span id="source-badge" class="source-pill">Loading…</span>
+        <span class="live-mode-badge">LIVE</span>
+        <span id="source-badge" class="source-pill">Connecting…</span>
       </div>
 
       <div class="topbar-center">
@@ -25,9 +26,6 @@
 
       <div class="topbar-right">
         <time id="live-clock" class="clock-readout" aria-label="Current system time">--:--:--</time>
-        <button id="export-btn" class="btn btn-secondary" type="button" disabled>
-          Export clip
-        </button>
         <button id="clear-focus-btn" class="btn btn-exit" type="button" disabled>
           Exit focus (Esc)
         </button>
@@ -35,7 +33,7 @@
     </header>
 
     <main class="workspace">
-      <section class="grid-pane" aria-label="Camera feeds">
+      <section class="grid-pane" aria-label="Live camera feeds">
         <div id="camera-grid" class="camera-grid"></div>
       </section>
 
@@ -43,7 +41,7 @@
         <section class="panel-card" aria-labelledby="target-heading">
           <h2 id="target-heading" class="panel-heading">Selected target</h2>
           <div id="selected-id-box" class="selected-id-box">
-            <span class="muted-text">None selected. Click a person in any camera or pick an ID below.</span>
+            <span class="muted-text">None selected. Click a person in any live camera or pick an ID below.</span>
           </div>
           <dl class="target-meta">
             <div class="meta-row">
@@ -55,17 +53,16 @@
               <dd id="meta-last-seen">—</dd>
             </div>
             <div class="meta-row">
-              <dt>Previous</dt>
+              <dt>Came from</dt>
               <dd id="meta-came-from">—</dd>
             </div>
           </dl>
-          <div id="jump-action" class="jump-action"></div>
         </section>
 
         <section class="panel-card" aria-labelledby="history-heading">
-          <h2 id="history-heading" class="panel-heading">Camera history</h2>
+          <h2 id="history-heading" class="panel-heading">Camera history (past only)</h2>
           <ol id="camera-history-list" class="history-list" aria-live="polite">
-            <li class="muted-text">Select a target to view camera history.</li>
+            <li class="muted-text">Select a target to view past camera visits.</li>
           </ol>
         </section>
 
@@ -81,30 +78,15 @@
       </aside>
     </main>
 
-    <footer class="transport-bar" aria-label="Playback and display controls">
-      <div class="transport-buttons">
-        <button id="play-btn" class="btn btn-primary" type="button" aria-pressed="false">
-          ▶ Play
-        </button>
-        <button id="step-back-btn" class="btn btn-secondary" type="button" aria-label="Step back 0.5 seconds">
-          ◀ −0.5 s
-        </button>
-        <button id="step-fwd-btn" class="btn btn-secondary" type="button" aria-label="Step forward 0.5 seconds">
-          +0.5 s ▶
-        </button>
-      </div>
-
-      <div class="scrubber-wrap">
-        <label for="time-scrubber" class="scrubber-label">
-          <span>Replay time</span>
-          <strong id="time-display">0.0 s</strong>
-        </label>
-        <input id="time-scrubber" type="range" min="0" max="24" step="0.5" value="0" aria-label="Replay time in seconds">
+    <footer class="transport-bar" aria-label="Live display controls">
+      <div class="live-poll-status" aria-live="polite">
+        <span class="poll-dot" aria-hidden="true"></span>
+        <span id="poll-status-text">Polling live feeds…</span>
       </div>
 
       <div class="transport-options">
-        <label for="blur-method" class="opt-label">Others</label>
-        <select id="blur-method" aria-label="How to hide other people in focus mode">
+        <label for="blur-method" class="opt-label">Focus blur</label>
+        <select id="blur-method" aria-label="How to blur frame and other people in focus mode">
           <option value="blur">Blur</option>
           <option value="grey">Grey out</option>
           <option value="both">Blur + grey</option>

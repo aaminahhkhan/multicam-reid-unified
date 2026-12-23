@@ -1,18 +1,17 @@
 "use strict";
 
+const POLL_MS = 250;
+
 const state = {
   cameras: [],
+  cameraSet: new Set(),
   identities: [],
-  timeMin: 0,
-  timeMax: 24,
-  t: 0,
   focusId: null,
   activeCamera: null,
-  playing: false,
-  timer: null,
   blurMethod: "blur",
   showTrail: true,
   requestSeq: 0,
+  polling: false,
 };
 
 const el = {
@@ -20,29 +19,28 @@ const el = {
   focusStatusPill: document.getElementById("focus-status-pill"),
   liveClock: document.getElementById("live-clock"),
   clearFocusBtn: document.getElementById("clear-focus-btn"),
-  exportBtn: document.getElementById("export-btn"),
-  playBtn: document.getElementById("play-btn"),
-  stepBackBtn: document.getElementById("step-back-btn"),
-  stepFwdBtn: document.getElementById("step-fwd-btn"),
-  timeScrubber: document.getElementById("time-scrubber"),
-  timeDisplay: document.getElementById("time-display"),
   blurMethod: document.getElementById("blur-method"),
   showTrail: document.getElementById("show-trail"),
+  pollStatusText: document.getElementById("poll-status-text"),
   selectedIdBox: document.getElementById("selected-id-box"),
   metaCurrentCam: document.getElementById("meta-current-cam"),
   metaLastSeen: document.getElementById("meta-last-seen"),
   metaCameFrom: document.getElementById("meta-came-from"),
-  jumpAction: document.getElementById("jump-action"),
   cameraHistoryList: document.getElementById("camera-history-list"),
   identityList: document.getElementById("identity-list"),
   cameraGrid: document.getElementById("camera-grid"),
 };
 
-function formatClockTime(seconds) {
-  const s = Math.max(0, Number(seconds));
-  const mins = Math.floor(s / 60);
-  const rem = s - mins * 60;
-  return `${String(mins).padStart(2, "0")}:${rem.toFixed(1).padStart(4, "0")}`;
+function formatUnixClock(ts) {
+  if (ts === null || ts === undefined || Number.isNaN(Number(ts))) {
+    return "--:--:--";
+  }
+  const d = new Date(Number(ts) * 1000);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  const tenths = Math.floor(d.getMilliseconds() / 100);
+  return `${hh}:${mm}:${ss}.${tenths}`;
 }
 
 function updateLiveClock() {
@@ -59,7 +57,6 @@ function updateTopStatus() {
     el.focusStatusPill.classList.remove("is-focused");
     el.focusStatusPill.textContent = "OVERVIEW MODE — SELECT A PERSON";
     el.clearFocusBtn.disabled = true;
-    el.exportBtn.disabled = true;
     return;
   }
   const ident = getIdentity(state.focusId);
@@ -70,11 +67,17 @@ function updateTopStatus() {
     el.focusStatusPill.textContent = `FOCUS LOCKED: G${String(state.focusId).padStart(4, "0")}`;
   }
   el.clearFocusBtn.disabled = false;
-  el.exportBtn.disabled = false;
 }
 
 function renderIdentityChips() {
   el.identityList.innerHTML = "";
+  if (state.identities.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted-text";
+    empty.textContent = "Waiting for live tracked IDs…";
+    el.identityList.appendChild(empty);
+    return;
+  }
   for (const item of state.identities) {
     const btn = document.createElement("button");
     btn.type = "button";
@@ -101,7 +104,7 @@ function renderIdentityChips() {
     meta.textContent = `${item.shape} · ${item.cameras.length} cam`;
 
     btn.append(left, meta);
-    // Persistent focus: selecting an ID locks focus ON until Esc or "Exit focus".
+    // Persistent focus: selecting locks focus ON until Esc or "Exit focus".
     btn.addEventListener("click", () => {
       setFocus(item.global_id);
     });
@@ -109,9 +112,25 @@ function renderIdentityChips() {
   }
 }
 
-function buildCameraGrid() {
+function ensureCameraTiles(cameraList) {
+  const names = cameraList.map((c) => c.camera_id);
+  const changed = names.length !== state.cameras.length || names.some((n, i) => n !== state.cameras[i]);
+  if (!changed) return;
+
+  state.cameras = names;
+  state.cameraSet = new Set(names);
   el.cameraGrid.innerHTML = "";
-  for (const cam of state.cameras) {
+
+  if (names.length === 0) {
+    const tile = document.createElement("article");
+    tile.className = "camera-tile";
+    tile.innerHTML =
+      '<div class="no-signal-overlay"><span class="no-signal-title">NO SIGNAL</span><span class="no-signal-sub">Waiting for live cameras in database…</span></div>';
+    el.cameraGrid.appendChild(tile);
+    return;
+  }
+
+  for (const cam of names) {
     const tile = document.createElement("article");
     tile.className = "camera-tile";
     tile.dataset.camera = cam;
@@ -124,14 +143,15 @@ function buildCameraGrid() {
 
     const hudTopRight = document.createElement("div");
     hudTopRight.className = "hud-top-right";
-    const replayBadge = document.createElement("span");
-    replayBadge.className = "hud-replay";
-    replayBadge.textContent = "REPLAY";
+    const liveBadge = document.createElement("span");
+    liveBadge.className = "hud-live is-offline";
+    liveBadge.id = `livebadge-${cam}`;
+    liveBadge.textContent = "NO SIGNAL";
     const hudTime = document.createElement("span");
     hudTime.className = "hud-time";
     hudTime.id = `time-${cam}`;
-    hudTime.textContent = formatClockTime(state.t);
-    hudTopRight.append(replayBadge, hudTime);
+    hudTime.textContent = "--:--:--";
+    hudTopRight.append(liveBadge, hudTime);
     hudTop.append(camName, hudTopRight);
 
     const stage = document.createElement("div");
@@ -143,7 +163,8 @@ function buildCameraGrid() {
     const img = document.createElement("img");
     img.className = "camera-img";
     img.id = `img-${cam}`;
-    img.alt = `${cam} replay feed`;
+    img.alt = `${cam} live feed`;
+    img.style.visibility = "hidden";
 
     const overlay = document.createElement("div");
     overlay.className = "bbox-overlay";
@@ -152,19 +173,32 @@ function buildCameraGrid() {
     frameBox.append(img, overlay);
     stage.append(frameBox);
 
+    const noSig = document.createElement("div");
+    noSig.className = "no-signal-overlay";
+    noSig.id = `nosig-${cam}`;
+    noSig.setAttribute("role", "status");
+    const nsTitle = document.createElement("span");
+    nsTitle.className = "no-signal-title";
+    nsTitle.textContent = "NO SIGNAL";
+    const nsSub = document.createElement("span");
+    nsSub.className = "no-signal-sub";
+    nsSub.id = `nosigsub-${cam}`;
+    nsSub.textContent = "Camera feed unavailable or stale (> 2 s)";
+    noSig.append(nsTitle, nsSub);
+
     const hudBottom = document.createElement("div");
     hudBottom.className = "hud-bottom";
     const status = document.createElement("span");
     status.className = "hud-status";
     status.id = `status-${cam}`;
-    status.textContent = "OVERVIEW";
+    status.textContent = "NO SIGNAL";
     const trailInfo = document.createElement("span");
     trailInfo.className = "hud-trail-info";
     trailInfo.id = `trailinfo-${cam}`;
     trailInfo.textContent = "";
     hudBottom.append(status, trailInfo);
 
-    tile.append(hudTop, stage, hudBottom);
+    tile.append(hudTop, stage, noSig, hudBottom);
     el.cameraGrid.appendChild(tile);
   }
 }
@@ -178,74 +212,93 @@ function setFocus(globalId, sourceCamera = null) {
   }
   updateTopStatus();
   renderIdentityChips();
-  refreshAll();
+  pollOnce();
 }
 
-function setTime(newT) {
-  const clamped = Math.max(state.timeMin, Math.min(state.timeMax, Number(newT)));
-  state.t = Math.round(clamped * 2) / 2;
-  el.timeScrubber.value = String(state.t);
-  el.timeDisplay.textContent = `${state.t.toFixed(1)} s`;
-  refreshAll();
-}
+function showNoSignal(cam, ageSeconds) {
+  const tile = document.querySelector(`[data-camera="${cam}"]`);
+  const img = document.getElementById(`img-${cam}`);
+  const overlay = document.getElementById(`overlay-${cam}`);
+  const noSig = document.getElementById(`nosig-${cam}`);
+  const nsSub = document.getElementById(`nosigsub-${cam}`);
+  const liveBadge = document.getElementById(`livebadge-${cam}`);
+  const hudTime = document.getElementById(`time-${cam}`);
+  const status = document.getElementById(`status-${cam}`);
 
-function togglePlay() {
-  state.playing = !state.playing;
-  el.playBtn.setAttribute("aria-pressed", String(state.playing));
-  el.playBtn.textContent = state.playing ? "⏸ Pause" : "▶ Play";
-  if (state.playing) {
-    state.timer = window.setInterval(() => {
-      // Video looping preserves state.focusId intentionally.
-      let next = state.t + 0.5;
-      if (next > state.timeMax) {
-        next = state.timeMin;
-      }
-      setTime(next);
-    }, 550);
-  } else if (state.timer !== null) {
-    window.clearInterval(state.timer);
-    state.timer = null;
+  if (tile) tile.classList.remove("is-target-visible");
+  if (img) {
+    img.removeAttribute("src");
+    img.style.visibility = "hidden";
+  }
+  if (overlay) overlay.innerHTML = "";
+  if (noSig) noSig.classList.remove("is-hidden");
+  if (nsSub) {
+    nsSub.textContent =
+      ageSeconds !== null && ageSeconds !== undefined
+        ? `Last frame ${ageSeconds.toFixed(1)} s ago (> 2 s limit)`
+        : "No frame received";
+  }
+  if (liveBadge) {
+    liveBadge.textContent = "NO SIGNAL";
+    liveBadge.classList.add("is-offline");
+  }
+  if (hudTime) hudTime.textContent = "--:--:--";
+  if (status) {
+    status.classList.remove("is-visible", "is-absent");
+    status.textContent = "NO SIGNAL";
   }
 }
 
 async function refreshCamera(cam, seq) {
-  const hudTime = document.getElementById(`time-${cam}`);
-  if (hudTime) {
-    hudTime.textContent = formatClockTime(state.t);
-  }
-
-  const params = new URLSearchParams({
-    camera_id: cam,
-    t: String(state.t),
-    blur_method: state.blurMethod,
-    show_trail: String(state.showTrail),
-  });
-  if (state.focusId !== null) {
-    params.set("focus_id", String(state.focusId));
-  }
-  const img = document.getElementById(`img-${cam}`);
-  if (img) {
-    img.src = `/api/frame?${params.toString()}&_=${Date.now()}`;
-  }
-
   try {
-    const res = await fetch(`/api/detections?camera_id=${encodeURIComponent(cam)}&t=${state.t}`);
-    if (seq !== state.requestSeq) return; // Drop stale responses
+    const res = await fetch(`/api/detections?camera_id=${encodeURIComponent(cam)}`, {
+      cache: "no-store",
+    });
+    if (seq !== state.requestSeq) return;
     const data = await res.json();
-    const overlay = document.getElementById(`overlay-${cam}`);
-    const status = document.getElementById(`status-${cam}`);
-    const frameBox = document.getElementById(`framebox-${cam}`);
-    if (!overlay || !status) return;
 
+    if (!data.online) {
+      showNoSignal(cam, data.age_seconds);
+      return;
+    }
+
+    const tile = document.querySelector(`[data-camera="${cam}"]`);
+    const img = document.getElementById(`img-${cam}`);
+    const overlay = document.getElementById(`overlay-${cam}`);
+    const frameBox = document.getElementById(`framebox-${cam}`);
+    const noSig = document.getElementById(`nosig-${cam}`);
+    const liveBadge = document.getElementById(`livebadge-${cam}`);
+    const hudTime = document.getElementById(`time-${cam}`);
+    const status = document.getElementById(`status-${cam}`);
+    if (!overlay || !status || !img) return;
+
+    if (noSig) noSig.classList.add("is-hidden");
+    if (liveBadge) {
+      liveBadge.textContent = "LIVE";
+      liveBadge.classList.remove("is-offline");
+    }
+    if (hudTime) hudTime.textContent = formatUnixClock(data.timestamp);
     if (frameBox && data.width > 0 && data.height > 0) {
       frameBox.style.aspectRatio = `${data.width} / ${data.height}`;
     }
-    overlay.innerHTML = "";
 
-    let hasFocused = false;
+    const params = new URLSearchParams({
+      camera_id: cam,
+      blur_method: state.blurMethod,
+      show_trail: String(state.showTrail),
+      _: String(Date.now()),
+    });
+    if (state.focusId !== null) {
+      params.set("focus_id", String(state.focusId));
+    }
+    img.src = `/api/frame?${params.toString()}`;
+    img.style.visibility = "visible";
+
+    overlay.innerHTML = "";
+    let hasConfirmedFocused = false;
     for (const det of data.detections) {
-      if (state.focusId !== null && det.global_id === state.focusId) {
-        hasFocused = true;
+      if (state.focusId !== null && det.global_id === state.focusId && det.confirmed) {
+        hasConfirmedFocused = true;
       }
       const [x1, y1, x2, y2] = det.bbox_norm;
       const btn = document.createElement("button");
@@ -267,36 +320,34 @@ async function refreshCamera(cam, seq) {
       overlay.appendChild(btn);
     }
 
-    const tile = document.querySelector(`[data-camera="${cam}"]`);
     if (tile) {
-      tile.classList.toggle("is-target-visible", state.focusId !== null && hasFocused);
+      tile.classList.toggle("is-target-visible", state.focusId !== null && hasConfirmedFocused);
     }
 
     status.classList.remove("is-visible", "is-absent");
     if (state.focusId === null) {
       status.textContent = `${data.detections.length} IN VIEW`;
-    } else if (hasFocused) {
+    } else if (hasConfirmedFocused) {
       status.classList.add("is-visible");
       status.textContent = `TARGET VISIBLE · G${String(state.focusId).padStart(4, "0")}`;
     } else {
       status.classList.add("is-absent");
-      status.textContent = "NOT IN VIEW · OTHERS BLURRED";
+      status.textContent = "FULLY BLURRED · NOT CONFIRMED";
     }
   } catch (_err) {
-    // Keep UI responsive on transient fetch errors
+    showNoSignal(cam, null);
   }
 }
 
 async function refreshSidePanel(seq) {
-  el.jumpAction.innerHTML = "";
   if (state.focusId === null) {
     el.selectedIdBox.innerHTML =
-      '<span class="muted-text">None selected. Click a person in any camera or pick an ID below.</span>';
+      '<span class="muted-text">None selected. Click a person in any live camera or pick an ID below.</span>';
     el.metaCurrentCam.textContent = "—";
     el.metaLastSeen.textContent = "—";
     el.metaCameFrom.textContent = "—";
     el.cameraHistoryList.innerHTML =
-      '<li class="muted-text">Select a target to view camera history.</li>';
+      '<li class="muted-text">Select a target to view past camera visits.</li>';
     for (const cam of state.cameras) {
       const info = document.getElementById(`trailinfo-${cam}`);
       if (info) info.textContent = "";
@@ -305,12 +356,12 @@ async function refreshSidePanel(seq) {
   }
 
   try {
-    const q = new URLSearchParams({ focus_id: String(state.focusId), t: String(state.t) });
+    const q = new URLSearchParams({ focus_id: String(state.focusId) });
     if (state.activeCamera) {
       q.set("camera_id", state.activeCamera);
     }
-    const res = await fetch(`/api/trail?${q.toString()}`);
-    if (seq !== state.requestSeq) return; // Drop stale responses
+    const res = await fetch(`/api/trail?${q.toString()}`, { cache: "no-store" });
+    if (seq !== state.requestSeq) return;
     const data = await res.json();
     const ident = getIdentity(state.focusId);
 
@@ -324,7 +375,7 @@ async function refreshSidePanel(seq) {
     const textWrap = document.createElement("div");
     const idLine = document.createElement("div");
     idLine.className = "selected-id-label";
-    idLine.textContent = `${data.label}`;
+    idLine.textContent = data.label;
     const metaLine = document.createElement("div");
     metaLine.className = "selected-id-meta";
     const statusText = ident ? ident.status_label : "";
@@ -334,46 +385,23 @@ async function refreshSidePanel(seq) {
 
     el.metaCurrentCam.textContent = data.visible_in.length > 0 ? data.visible_in.join(", ") : "Out of view";
     el.metaLastSeen.textContent = data.last_seen
-      ? `${data.last_seen.camera_id} @ ${formatClockTime(data.last_seen.timestamp)} (${data.last_seen.seconds_ago}s ago)`
+      ? `${data.last_seen.camera_id} @ ${formatUnixClock(data.last_seen.timestamp)}`
       : "Not seen yet";
     el.metaCameFrom.textContent = data.came_from ? data.came_from.note : "—";
-
-    if (data.next_camera) {
-      const jumpBtn = document.createElement("button");
-      jumpBtn.type = "button";
-      jumpBtn.className = "btn btn-primary";
-      jumpBtn.textContent = `Jump to ${data.next_camera.to_camera} (+${data.next_camera.in_seconds} s)`;
-      jumpBtn.addEventListener("click", () => {
-        state.activeCamera = data.next_camera.to_camera;
-        setTime(data.next_camera.to_timestamp);
-      });
-      el.jumpAction.appendChild(jumpBtn);
-    }
 
     el.cameraHistoryList.innerHTML = "";
     const hist = data.camera_history || [];
     if (hist.length === 0) {
-      el.cameraHistoryList.innerHTML = '<li class="muted-text">No sightings at or before this time.</li>';
+      el.cameraHistoryList.innerHTML = '<li class="muted-text">No past sightings yet.</li>';
     } else {
       for (const entry of hist) {
         const li = document.createElement("li");
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "history-item-btn";
+        li.className = "history-item-btn";
         const camSpan = document.createElement("span");
         camSpan.textContent = entry.camera_id.toUpperCase();
         const spanTime = document.createElement("span");
-        spanTime.textContent = `${formatClockTime(entry.enter_time)}–${formatClockTime(entry.exit_time)}`;
-        btn.append(camSpan, spanTime);
-        btn.setAttribute(
-          "aria-label",
-          `Jump to ${entry.camera_id} at ${entry.enter_time} seconds (${entry.sightings} sightings)`
-        );
-        btn.addEventListener("click", () => {
-          state.activeCamera = entry.camera_id;
-          setTime(entry.enter_time);
-        });
-        li.appendChild(btn);
+        spanTime.textContent = `${formatUnixClock(entry.enter_time)}–${formatUnixClock(entry.exit_time)}`;
+        li.append(camSpan, spanTime);
         el.cameraHistoryList.appendChild(li);
       }
     }
@@ -382,83 +410,57 @@ async function refreshSidePanel(seq) {
       const info = document.getElementById(`trailinfo-${cam}`);
       if (!info) continue;
       const pts = data.trails[cam] || [];
-      if (pts.length === 0) {
-        info.textContent = "";
-      } else {
-        info.textContent = `TRAIL ${pts.length} PTS`;
-      }
+      info.textContent = pts.length > 0 ? `TRAIL ${pts.length} PTS` : "";
     }
   } catch (_err) {
-    // Keep UI responsive on transient fetch errors
+    // Keep UI responsive on transient errors
   }
 }
 
-function refreshAll() {
+async function pollOnce() {
+  if (state.polling) return;
+  state.polling = true;
   state.requestSeq += 1;
   const seq = state.requestSeq;
-  for (const cam of state.cameras) {
-    refreshCamera(cam, seq);
-  }
-  refreshSidePanel(seq);
-}
-
-async function handleExport() {
-  if (state.focusId === null) return;
-  const cam = state.activeCamera || state.cameras[0];
   try {
-    const res = await fetch("/api/export", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        camera_id: cam,
-        focus_id: state.focusId,
-        blur_method: state.blurMethod,
-        show_trail: state.showTrail,
-      }),
-    });
+    const res = await fetch("/api/state", { cache: "no-store" });
+    if (seq !== state.requestSeq) return;
     const data = await res.json();
-    el.focusStatusPill.textContent = data.message;
+    el.sourceBadge.textContent = data.source_name;
+    state.identities = data.identities || [];
+    const onlineCount = (data.cameras || []).filter((c) => c.online).length;
+    el.pollStatusText.textContent = `LIVE · ${onlineCount}/${(data.cameras || []).length} online`;
+
+    ensureCameraTiles(data.cameras || []);
+    updateTopStatus();
+    renderIdentityChips();
+
+    await Promise.all([
+      ...state.cameras.map((cam) => refreshCamera(cam, seq)),
+      refreshSidePanel(seq),
+    ]);
   } catch (_err) {
-    el.focusStatusPill.textContent = "Export failed. Check server logs.";
+    el.pollStatusText.textContent = "Disconnected — retrying…";
+    for (const cam of state.cameras) {
+      showNoSignal(cam, null);
+    }
+  } finally {
+    state.polling = false;
   }
 }
 
-async function init() {
+function init() {
   updateLiveClock();
   window.setInterval(updateLiveClock, 1000);
 
-  const res = await fetch("/api/state");
-  const data = await res.json();
-  state.cameras = data.cameras;
-  state.identities = data.identities;
-  state.timeMin = data.time_min;
-  state.timeMax = data.time_max;
-  state.t = data.time_min;
-
-  el.sourceBadge.textContent = data.source_name;
-  el.timeScrubber.min = String(data.time_min);
-  el.timeScrubber.max = String(data.time_max);
-  el.timeScrubber.value = String(data.time_min);
-  el.timeDisplay.textContent = `${data.time_min.toFixed(1)} s`;
-
-  buildCameraGrid();
-  updateTopStatus();
-  renderIdentityChips();
-  refreshAll();
-
   el.clearFocusBtn.addEventListener("click", () => setFocus(null));
-  el.exportBtn.addEventListener("click", handleExport);
-  el.playBtn.addEventListener("click", togglePlay);
-  el.stepBackBtn.addEventListener("click", () => setTime(state.t - 0.5));
-  el.stepFwdBtn.addEventListener("click", () => setTime(state.t + 0.5));
-  el.timeScrubber.addEventListener("input", (e) => setTime(e.target.value));
   el.blurMethod.addEventListener("change", (e) => {
     state.blurMethod = e.target.value;
-    refreshAll();
+    pollOnce();
   });
   el.showTrail.addEventListener("change", (e) => {
     state.showTrail = e.target.checked;
-    refreshAll();
+    pollOnce();
   });
 
   document.addEventListener("keydown", (e) => {
@@ -467,12 +469,11 @@ async function init() {
     }
     if (e.key === "Escape" && state.focusId !== null) {
       setFocus(null);
-    } else if (e.key === "ArrowRight") {
-      setTime(state.t + 0.5);
-    } else if (e.key === "ArrowLeft") {
-      setTime(state.t - 0.5);
     }
   });
+
+  pollOnce();
+  window.setInterval(pollOnce, POLL_MS);
 }
 
 init();
