@@ -328,6 +328,100 @@ def draw_label_badge(
     )
 
 
+CONFIRMED_STATUSES = frozenset({"confirmed", "matched", "assigned", "overlap_linked"})
+
+
+def is_confirmed_status(status: str | None) -> bool:
+    """Return True only when a detection status is explicitly confirmed."""
+    return (status or "").strip().lower() in CONFIRMED_STATUSES
+
+
+def blur_whole_frame(
+    frame: np.ndarray,
+    method: str = "blur",
+    ksize: int = 51,
+) -> np.ndarray:
+    """Blur and/or grey out the entire frame for strict privacy in live focus mode."""
+    out = frame.copy()
+    h, w = out.shape[:2]
+    blur_region(out, (0, 0, w, h), method=method, ksize=ksize)
+    return out
+
+
+def render_live_focus_frame(
+    frame: np.ndarray,
+    observations: Sequence[ObservationRecord],
+    focus_global_id: int | None = None,
+    trail_points: Sequence[tuple[float, float, float] | tuple[float, float]] = (),
+    *,
+    blur_method: str = "blur",
+    blur_ksize: int = 51,
+    show_trail: bool = True,
+    jump_note: str | None = None,
+) -> np.ndarray:
+    """Render one live camera frame.
+
+    In focus mode (`focus_global_id is not None`):
+    - Blurs the **entire** frame first (background + all other people + unconfirmed boxes).
+    - Keeps sharp **only** confirmed boxes matching `focus_global_id` from this exact frame.
+    - Pending, uncertain, tentative, unassigned, or missing -> returns a fully blurred frame.
+    """
+    h, w = frame.shape[:2]
+
+    if focus_global_id is not None:
+        confirmed_focused = [
+            obs for obs in observations
+            if obs.global_id is not None
+            and int(obs.global_id) == int(focus_global_id)
+            and is_confirmed_status(obs.status)
+        ]
+
+        sharp_crops: list[tuple[tuple[int, int, int, int], np.ndarray]] = []
+        for obs in confirmed_focused:
+            clipped = _clip_bbox(obs.bbox, w, h)
+            if clipped is not None:
+                x1, y1, x2, y2 = clipped
+                sharp_crops.append((clipped, frame[y1:y2, x1:x2].copy()))
+
+        # Blur the WHOLE frame so no unblurred pixels ever leave the server in focus mode.
+        out = blur_whole_frame(frame, method=blur_method, ksize=blur_ksize)
+
+        for (x1, y1, x2, y2), crop in sharp_crops:
+            out[y1:y2, x1:x2] = crop
+
+        style = style_for_id(focus_global_id)
+        if show_trail and trail_points:
+            draw_trail(out, trail_points, style)
+
+        for obs in confirmed_focused:
+            clipped = _clip_bbox(obs.bbox, w, h)
+            if clipped is None:
+                continue
+            x1, y1, x2, y2 = clipped
+            cv2.rectangle(out, (x1, y1), (x2, y2), (0, 0, 0), 5)
+            cv2.rectangle(out, (x1, y1), (x2, y2), style.bgr, 3)
+            label = f"{format_global_id(obs.global_id)}  L{obs.local_id}"
+            draw_label_badge(out, label, x1, max(24, y1 - 4), style, font_scale=0.6)
+    else:
+        out = frame.copy()
+        for obs in observations:
+            clipped = _clip_bbox(obs.bbox, w, h)
+            if clipped is None:
+                continue
+            x1, y1, x2, y2 = clipped
+            style = style_for_id(obs.global_id)
+            cv2.rectangle(out, (x1, y1), (x2, y2), (0, 0, 0), 3)
+            cv2.rectangle(out, (x1, y1), (x2, y2), style.bgr, 2)
+            label = f"{format_global_id(obs.global_id)} L{obs.local_id}"
+            draw_label_badge(out, label, x1, max(24, y1 - 4), style, font_scale=0.5)
+
+    if jump_note:
+        cv2.rectangle(out, (0, 0), (w, 28), (18, 52, 86), cv2.FILLED)
+        cv2.putText(out, jump_note, (10, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+
+    return out
+
+
 def render_focus_frame(
     frame: np.ndarray,
     observations: Sequence[ObservationRecord],

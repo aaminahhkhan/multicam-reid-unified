@@ -8,10 +8,12 @@ can be demonstrated and tested before real models or live feeds are attached.
 from __future__ import annotations
 
 import bisect
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import sqlite3
-from typing import Protocol
+import time
+from typing import Callable, Protocol
 
 import cv2
 import numpy as np
@@ -24,12 +26,309 @@ from .focus_render import (
     find_next_camera,
     foot_point,
     format_global_id,
+    is_confirmed_status,
     plain_status_label,
     style_for_id,
 )
 
 FRAME_W = 640
 FRAME_H = 360
+DEFAULT_STALE_SECONDS = 2.0
+
+
+@dataclass(frozen=True)
+class LiveFramePacket:
+    """One camera's newest frame and its exact matching boxes from `live_frames`."""
+    camera_id: str
+    timestamp: float
+    age_seconds: float
+    online: bool
+    frame: np.ndarray | None
+    observations: list[ObservationRecord]
+
+
+def _parse_live_boxes(camera_id: str, timestamp: float, boxes_json: str | None) -> list[ObservationRecord]:
+    if not boxes_json:
+        return []
+    try:
+        raw_boxes = json.loads(boxes_json)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(raw_boxes, list):
+        return []
+    parsed: list[ObservationRecord] = []
+    for entry in raw_boxes:
+        if not isinstance(entry, dict):
+            continue
+        bbox = entry.get("bbox")
+        if not isinstance(bbox, (list, tuple)) or len(bbox) < 4:
+            continue
+        gid = entry.get("global_id")
+        status = str(entry.get("status", "pending"))
+        conf = entry.get("confidence")
+        conf_val = float(conf) if conf is not None else (0.95 if is_confirmed_status(status) else 0.0)
+        parsed.append(ObservationRecord(
+            timestamp=float(timestamp),
+            camera_id=str(camera_id),
+            local_id=int(entry.get("local_id", 0)),
+            global_id=int(gid) if gid is not None else None,
+            bbox=tuple(float(v) for v in bbox[:4]),
+            status=status,
+            confidence=conf_val,
+        ))
+    return parsed
+
+
+class LiveFocusStore:
+    """Read-only live WAL SQLite reader for `live_frames` and `observations`.
+
+    Never caches the database at startup and never reads future rows:
+    every trail, identity summary, `came_from`, and history query enforces
+    `timestamp <= cutoff_time`.
+    """
+
+    is_live = True
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        stale_seconds: float = DEFAULT_STALE_SECONDS,
+        now_fn: Callable[[], float] = time.time,
+    ):
+        self.db_path = Path(db_path)
+        self.source_name = f"LIVE SQLite: {self.db_path.name}"
+        self.stale_seconds = max(0.1, float(stale_seconds))
+        self.now_fn = now_fn
+
+    def _connect(self) -> sqlite3.Connection | None:
+        if not self.db_path.is_file():
+            return None
+        conn = sqlite3.connect(str(self.db_path), timeout=2.0)
+        try:
+            conn.execute("PRAGMA query_only=ON")
+        except sqlite3.Error:
+            pass
+        return conn
+
+    def _fetch_live_rows(self) -> list[tuple[str, float, bytes | None, str | None]]:
+        conn = self._connect()
+        if conn is None:
+            return []
+        try:
+            return conn.execute(
+                "SELECT camera_id, timestamp, jpeg, boxes FROM live_frames ORDER BY camera_id ASC"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        finally:
+            conn.close()
+
+    def _fetch_observations_up_to(
+        self,
+        cutoff_time: float,
+        *,
+        global_id: int | None = None,
+        camera_id: str | None = None,
+    ) -> list[ObservationRecord]:
+        conn = self._connect()
+        if conn is None:
+            return []
+        clauses = ["timestamp <= ?"]
+        params: list[object] = [float(cutoff_time)]
+        if global_id is not None:
+            clauses.append("global_id = ?")
+            params.append(int(global_id))
+        if camera_id is not None:
+            clauses.append("camera_id = ?")
+            params.append(str(camera_id))
+        sql = (
+            "SELECT timestamp, camera_id, local_id, global_id, status, confidence, bbox "
+            f"FROM observations WHERE {' AND '.join(clauses)} ORDER BY timestamp ASC"
+        )
+        try:
+            rows = conn.execute(sql, params).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        finally:
+            conn.close()
+
+        records: list[ObservationRecord] = []
+        for ts, cam, local_id, gid, status, conf, bbox_json in rows:
+            try:
+                box = tuple(float(v) for v in json.loads(bbox_json)[:4])
+            except (TypeError, ValueError):
+                continue
+            records.append(ObservationRecord(
+                timestamp=float(ts),
+                camera_id=str(cam),
+                local_id=int(local_id),
+                global_id=int(gid) if gid is not None else None,
+                bbox=box,
+                status=str(status),
+                confidence=float(conf),
+            ))
+        return records
+
+    def list_cameras(self) -> list[str]:
+        rows = self._fetch_live_rows()
+        return [str(r[0]) for r in rows]
+
+    def get_live_frame(self, camera_id: str) -> LiveFramePacket | None:
+        conn = self._connect()
+        if conn is None:
+            return None
+        try:
+            row = conn.execute(
+                "SELECT camera_id, timestamp, jpeg, boxes FROM live_frames WHERE camera_id = ?",
+                (str(camera_id),),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        finally:
+            conn.close()
+
+        if row is None:
+            return None
+        cam, ts, jpeg_bytes, boxes_json = row
+        ts_val = float(ts)
+        now = float(self.now_fn())
+        age = max(0.0, now - ts_val)
+        if age > self.stale_seconds or not jpeg_bytes:
+            return LiveFramePacket(
+                camera_id=str(cam),
+                timestamp=ts_val,
+                age_seconds=round(age, 2),
+                online=False,
+                frame=None,
+                observations=[],
+            )
+        arr = np.frombuffer(bytes(jpeg_bytes), dtype=np.uint8)
+        frame = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if frame is None:
+            return LiveFramePacket(
+                camera_id=str(cam),
+                timestamp=ts_val,
+                age_seconds=round(age, 2),
+                online=False,
+                frame=None,
+                observations=[],
+            )
+        obs = _parse_live_boxes(str(cam), ts_val, boxes_json)
+        return LiveFramePacket(
+            camera_id=str(cam),
+            timestamp=ts_val,
+            age_seconds=round(age, 2),
+            online=True,
+            frame=frame,
+            observations=obs,
+        )
+
+    def snapshot_state(self) -> dict:
+        now = float(self.now_fn())
+        rows = self._fetch_live_rows()
+        cameras: list[dict] = []
+        fresh_ts_by_cam: dict[str, float] = {}
+        for cam, ts, _jpeg, boxes_json in rows:
+            ts_val = float(ts)
+            age = max(0.0, now - ts_val)
+            online = age <= self.stale_seconds
+            if online:
+                fresh_ts_by_cam[str(cam)] = ts_val
+            cameras.append({
+                "camera_id": str(cam),
+                "timestamp": ts_val,
+                "age_seconds": round(age, 2),
+                "online": online,
+            })
+
+        # Strictly cap identities to <= newest live frame timestamp (never future rows)
+        identities: list[dict] = []
+        if fresh_ts_by_cam:
+            cutoff = max(fresh_ts_by_cam.values())
+            obs = self._fetch_observations_up_to(cutoff)
+            # Only include rows for each camera that are <= that camera's current frame time
+            filtered = [
+                r for r in obs
+                if r.camera_id in fresh_ts_by_cam and r.timestamp <= fresh_ts_by_cam[r.camera_id]
+            ]
+            # Also include confirmed/pending IDs from currently fresh frames
+            for cam, ts, _jpeg, boxes_json in rows:
+                cam_s = str(cam)
+                if cam_s in fresh_ts_by_cam:
+                    filtered.extend(_parse_live_boxes(cam_s, float(ts), boxes_json))
+            identities = _summary_for_ids(filtered)
+        else:
+            # No fresh cameras right now: still never read future rows past `now`
+            obs = self._fetch_observations_up_to(now)
+            identities = _summary_for_ids(obs)
+
+        return {
+            "source_name": self.source_name,
+            "is_live": True,
+            "stale_seconds": self.stale_seconds,
+            "server_time": now,
+            "cameras": cameras,
+            "identities": identities,
+        }
+
+    def trail_for_camera(self, global_id: int, camera_id: str, cutoff_time: float) -> list[dict]:
+        obs = self._fetch_observations_up_to(cutoff_time, global_id=global_id, camera_id=camera_id)
+        return _build_trail_dict(obs, global_id, cutoff_time, None).get(camera_id, [])
+
+    def trail_snapshot(self, focus_id: int, active_camera: str | None = None) -> dict:
+        now = float(self.now_fn())
+        rows = self._fetch_live_rows()
+        fresh_ts_by_cam: dict[str, float] = {}
+        visible_in: list[str] = []
+        for cam, ts, _jpeg, boxes_json in rows:
+            cam_s = str(cam)
+            ts_val = float(ts)
+            if max(0.0, now - ts_val) <= self.stale_seconds:
+                fresh_ts_by_cam[cam_s] = ts_val
+                boxes = _parse_live_boxes(cam_s, ts_val, boxes_json)
+                if any(
+                    o.global_id is not None
+                    and int(o.global_id) == int(focus_id)
+                    and is_confirmed_status(o.status)
+                    for o in boxes
+                ):
+                    visible_in.append(cam_s)
+
+        if not fresh_ts_by_cam:
+            cutoff = now
+            obs = self._fetch_observations_up_to(cutoff, global_id=focus_id)
+        else:
+            max_cutoff = max(fresh_ts_by_cam.values())
+            raw_obs = self._fetch_observations_up_to(max_cutoff, global_id=focus_id)
+            obs = [
+                r for r in raw_obs
+                if r.camera_id in fresh_ts_by_cam and r.timestamp <= fresh_ts_by_cam[r.camera_id]
+                or (r.camera_id not in fresh_ts_by_cam and r.timestamp <= max_cutoff)
+            ]
+            cutoff = max_cutoff
+
+        trails = _build_trail_dict(obs, focus_id, cutoff, None)
+        current_cam = active_camera if active_camera in fresh_ts_by_cam else (visible_in[0] if visible_in else None)
+        came_from = (
+            compute_camera_transition(obs, focus_id, current_cam, fresh_ts_by_cam.get(current_cam, cutoff))
+            if current_cam else None
+        )
+        history, last_seen = compute_camera_history(obs, focus_id, cutoff)
+        style = style_for_id(focus_id)
+        return {
+            "focus_id": focus_id,
+            "label": format_global_id(focus_id),
+            "color_name": style.name,
+            "hex_color": style.hex_color,
+            "shape": style.shape,
+            "shape_symbol": SHAPE_SYMBOLS.get(style.shape, "●"),
+            "visible_in": visible_in,
+            "trails": trails,
+            "came_from": came_from,
+            "camera_history": history,
+            "last_seen": last_seen,
+        }
 
 
 class FocusDataStore(Protocol):

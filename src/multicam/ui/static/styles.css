@@ -86,6 +86,22 @@ html, body {
   flex-shrink: 0;
 }
 
+.brand-dot.is-live {
+  background: var(--live-green);
+}
+
+.live-mode-badge {
+  font-family: var(--mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: #fff;
+  background: #0b6e4f;
+  border: 1px solid #009e73;
+  padding: 0.15rem 0.45rem;
+  border-radius: 3px;
+}
+
 .topbar h1 {
   margin: 0;
   font-size: 1rem;
@@ -314,15 +330,67 @@ html, body {
   gap: 0.35rem;
 }
 
-.hud-replay {
+.hud-live {
   font-family: var(--mono);
   font-size: 0.68rem;
   font-weight: 700;
   letter-spacing: 0.08em;
   color: #fff;
-  background: #8c2d19;
-  padding: 0.1rem 0.35rem;
+  background: #0b6e4f;
+  border: 1px solid #009e73;
+  padding: 0.1rem 0.38rem;
   border-radius: 3px;
+}
+
+.hud-live.is-offline {
+  background: #5c1919;
+  border-color: #d55e00;
+}
+
+.no-signal-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  background: #090d13;
+  color: #e6eef8;
+  font-family: var(--mono);
+  z-index: 2;
+}
+
+.no-signal-overlay.is-hidden {
+  display: none;
+}
+
+.no-signal-title {
+  font-size: 1.25rem;
+  font-weight: 700;
+  letter-spacing: 0.16em;
+  color: #ff9c6e;
+}
+
+.no-signal-sub {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.live-poll-status {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-family: var(--mono);
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.poll-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--live-green);
 }
 
 .hud-time {
@@ -568,6 +636,7 @@ html, body {
 .transport-bar {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 1rem;
   padding: 0 1rem;
   background: var(--panel);
